@@ -1,0 +1,13 @@
+{
+  "name": "Figma Local Bridge",
+  "id": "figma-local-bridge",
+  "api": "1.0.0",
+  "main": "code.js",
+  "ui": "ui.html",
+  "editorType": ["figma", "dev"],
+  "capabilities": ["inspect"],
+  "networkAccess": {
+    "allowedDomains": ["ws://localhost:3056"],
+    "reasoning": "Connects only to the local WebSocket relay (bridge/server.ts) to pass design geometry and exported images to local tools. Nothing leaves this machine."
+  }
+}

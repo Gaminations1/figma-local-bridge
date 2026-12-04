@@ -1,0 +1,59 @@
+<!doctype html>
+<html>
+<body style="font: 12px/1 -apple-system, sans-serif; margin: 0; padding: 0 8px 0 12px; height: 44px;
+             display: flex; align-items: center; gap: 8px; color: #333; overflow: hidden">
+  <span id="dot" style="width: 8px; height: 8px; border-radius: 50%; background: #c00; flex: none"></span>
+  <span style="flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">
+    <span id="s">Connecting…</span> <span id="n" style="color: #888"></span>
+  </span>
+  <button id="hide" title="Hide this panel. The bridge keeps running; run the plugin again to show it."
+          style="flex: none; font: inherit; padding: 5px 10px; border: 1px solid #ccc; border-radius: 5px;
+                 background: #fff; cursor: pointer">Hide</button>
+  <script>
+    // The plugin main thread (code.js) sandbox has no network access; only the UI iframe does.
+    // So the WebSocket client lives here and forwards commands to the main thread via postMessage.
+    // This iframe keeps running while the panel is hidden, so hiding does not disconnect.
+    var PORT = 3056;
+    var ws = null;
+    var served = 0;
+
+    function setStatus(text, ok) {
+      document.getElementById('s').textContent = text;
+      document.getElementById('dot').style.background = ok ? '#0a0' : '#c00';
+    }
+
+    function connect() {
+      ws = new WebSocket('ws://localhost:' + PORT + '/?role=figma');
+      ws.onopen = function () { setStatus('Connected :' + PORT, true); };
+      ws.onmessage = function (e) {
+        try {
+          var m = JSON.parse(e.data);
+          parent.postMessage({ pluginMessage: Object.assign({ type: 'cmd' }, m) }, '*');
+        } catch (_) {}
+      };
+      ws.onclose = function () {
+        setStatus('Disconnected, retrying…', false);
+        setTimeout(connect, 2000);
+      };
+      ws.onerror = function () { ws.close(); };
+    }
+
+    document.getElementById('hide').onclick = function () {
+      parent.postMessage({ pluginMessage: { type: 'hide' } }, '*');
+    };
+
+    // Main-thread reply -> send back to the relay
+    window.onmessage = function (e) {
+      var m = e.data.pluginMessage;
+      if (m && ws && ws.readyState === 1) {
+        ws.send(JSON.stringify(m));
+        served++;
+        document.getElementById('n').textContent = '· ' + served;
+        document.getElementById('n').title = served + ' commands handled';
+      }
+    };
+
+    connect();
+  </script>
+</body>
+</html>

@@ -1,0 +1,174 @@
+# bridge — direct Figma plugin channel (instead of REST / MCP)
+
+Reading structure and exporting images both skip Figma's servers: **no token, no quota**.
+
+```
+Figma Desktop                       This machine                  Your tools
+┌──────────────────┐   WS   ┌───────────────┐   WS   ┌──────────────────┐
+│ plugin/code.js    │◄─────►│ server.ts      │◄─────►│ cli.ts            │
+│  reads in-memory  │        │  :3056 relay   │        │  bun bridge/cli…  │
+│ plugin/ui.html    │        │               │        │                  │
+└──────────────────┘        └───────────────┘        └──────────────────┘
+```
+
+## Why it is not rate-limited
+
+- **Structure** comes from `figma.root` / `getNodeByIdAsync` / `findAll`. Figma Desktop already
+  has the scene graph in memory; this is just JS walking objects inside the app. No HTTP request,
+  so the server never knows you read anything.
+- **Images** come from `node.exportAsync()`. Figma's own renderer rasterises locally, and the
+  bytes come back as base64 (`figma.base64Encode`) over the local WebSocket.
+
+By contrast, REST `GET /v1/images/:key` asks Figma's servers to render for you, and once the quota
+is used up `retry-after` can be ~4.5 days. MCP is similar: `get_design_context` / `download_assets`
+are metered per plan, and the Starter allowance runs out quickly. This bridge uses neither; the only
+limit is your machine.
+
+## What you get beyond REST
+
+| Capability | REST | This bridge |
+|---|---|---|
+| Image export quota | 429, retry-after ≈ 4.5 days | Unlimited |
+| `absoluteRenderBounds` | Available, but exports are limited | Available and verifiable right away: exact text ink bounds |
+| Hidden nodes | Only a `hidden` flag; export gives a blank 1x1 | Temporarily made visible for export, then restored |
+| Hidden/visible naming | Easy to confuse (`visible` vs `hidden`) | Always serialised as `hidden`, same as REST |
+| Freshness | A dump is a snapshot and goes stale | Reads the current document every time |
+| Pointing at a layer | Not possible | `sel` reads whatever you selected in Figma |
+
+## Install (once)
+
+1. Start the relay (from the `figma-bridge` folder):
+
+   ```bash
+   bun run bridge/server.ts
+   ```
+
+2. Figma Desktop → **Plugins → Development → Import plugin from manifest…**
+   → choose `bridge/plugin/manifest.json`
+3. Open the design file → run **Figma Local Bridge** → the panel shows "Connected to bridge :3056".
+
+Keep the plugin panel open to stay online. It reconnects automatically 2s after a drop.
+
+> **`allowedDomains` must use `localhost`, not a bare IP.**
+> `ws://127.0.0.1:3056` is rejected: `Manifest error: Invalid value for devAllowedDomains.
+> 'ws://127.0.0.1:3056' must be a valid URL.` Keep `ws://localhost:3056`.
+>
+> If you change the port and still get a manifest error, a fallback is
+> `{"allowedDomains":["*"],"reasoning":"Local WebSocket relay"}`.
+
+## Usage
+
+```bash
+bun bridge/cli.ts info                                    # file name / pages / current page
+bun bridge/cli.ts dump --node 104:5121 --out hall         # flat node tree → out/figma/hall.json
+bun bridge/cli.ts dump --node 104:5411 --depth 6          # limit depth
+bun bridge/cli.ts find --name Header --type FRAME         # search by name/type
+bun bridge/cli.ts find --text "Sign in" --all-pages       # search text across the whole file
+bun bridge/cli.ts sel --depth 3                           # read the layer selected in Figma
+bun bridge/cli.ts export --node 104:5528 --out out/raw/card.png --scale 2
+bun bridge/cli.ts batch --manifest out/raw/cards.json     # export many in one round trip
+```
+
+`dump` output has the same fields as a REST dump: `id/name/type/x/y/w/h/depth/font/fills/
+effects/layout/exportSettings/renderBounds`, in depth-first order.
+
+`batch` manifest format:
+
+```json
+[
+  { "nodeId": "104:5528", "out": "out/raw/cover-a.png", "scale": 2 },
+  { "nodeId": "104:5550", "out": "out/raw/cover-b.png", "scale": 2 }
+]
+```
+
+## Plugin panel
+
+The panel is a small bar showing the connection status. Click **Hide** to hide it: the bridge keeps
+running and stays connected. Run the plugin again from the Plugins menu to show it.
+
+```bash
+bun bridge/cli.ts panel hide    # hide the panel (still connected)
+bun bridge/cli.ts panel show    # show it again
+bun bridge/cli.ts panel stop    # stop the plugin (disconnects)
+```
+
+## Editing
+
+The bridge can also change the open file. Edits happen inside Figma Desktop exactly like your own
+changes, so there is still no quota and no cost. You need edit access to the file (Dev Mode and
+view-only files are read-only).
+
+**Every edit is a preview unless you add `--apply`.** The plugin always validates the whole request
+first; if anything is wrong, nothing changes. With `--apply`, everything in one request becomes a
+single undo step, so **Cmd+Z** in Figma reverts it.
+
+```bash
+bun bridge/cli.ts set    --node 12:34 --props '{"opacity":0.5,"fills":"#FF8800"}' --apply
+bun bridge/cli.ts text   --node 12:35 --text "Play now" --apply
+bun bridge/cli.ts delete --node 12:36 --apply
+bun bridge/cli.ts edit   --file ops.json --apply          # many operations at once
+bun bridge/cli.ts edit   --json '[{"op":"set","node":"12:34","props":{"visible":false}}]'
+```
+
+### Operations (`edit`)
+
+| op | Fields | Does |
+|---|---|---|
+| `set` | `node`, `props` | Change properties |
+| `create` | `type`, `parent?`, `index?`, `props?`, `as?` | New `FRAME` `RECTANGLE` `ELLIPSE` `TEXT` `LINE` `POLYGON` `STAR` `COMPONENT` |
+| `instance` | `component` (id) or `componentKey` (library), `parent?`, `index?`, `props?`, `as?` | Place a component instance |
+| `duplicate` | `node`, `parent?`, `index?`, `props?`, `as?` | Copy a layer |
+| `move` | `node`, `parent`, `index?` | Move into another frame/group |
+| `group` | `nodes`, `name?`, `as?` | Group layers |
+| `delete` | `node` | Remove a layer |
+| `select` | `nodes` | Select and zoom to layers in Figma |
+
+`parent` defaults to the current page. `as: "card"` names a new layer so later operations in the
+same request can use `"$card"` as a node or parent.
+
+Example `ops.json`:
+
+```json
+[
+  { "op": "create", "type": "FRAME", "as": "card",
+    "props": { "name": "Card", "width": 240, "height": 120, "fills": "#1E1E2E", "cornerRadius": 16,
+               "layoutMode": "VERTICAL", "padding": 16, "itemSpacing": 8 } },
+  { "op": "create", "type": "TEXT", "parent": "$card",
+    "props": { "characters": "Hello", "fontSize": 18, "fontStyle": "Bold", "fills": "#FFFFFF" } },
+  { "op": "select", "nodes": ["$card"] }
+]
+```
+
+### Properties (`props`)
+
+- **Basics:** `name`, `x`, `y`, `width`, `height`, `visible`, `locked`, `opacity`, `rotation`, `blendMode`, `clipsContent`
+- **Corners:** `cornerRadius`, `topLeftRadius`, `topRightRadius`, `bottomLeftRadius`, `bottomRightRadius`
+- **Paint:** `fills`, `strokes` (`"#RRGGBB"`, `"#RRGGBBAA"`, a list, `{ "type": "SOLID", "color": "#hex", "opacity": 0.5 }`, gradients as `{ "type": "GRADIENT_LINEAR", "stops": [{ "pos": 0, "color": "#hex" }] }`, or `null` for none), `strokeWeight`, `strokeAlign`
+- **Effects:** `effects` (`{ "type": "DROP_SHADOW", "color": "#000000", "opacity": 0.25, "offset": { "x": 0, "y": 4 }, "radius": 12, "spread": 0 }`, `INNER_SHADOW`, `LAYER_BLUR`, `BACKGROUND_BLUR`, or `null`)
+- **Auto-layout:** `layoutMode`, `itemSpacing`, `counterAxisSpacing`, `padding` (number or `[top, right, bottom, left]`), `paddingTop`…`paddingLeft`, `primaryAxisAlignItems`, `counterAxisAlignItems`, `primaryAxisSizingMode`, `counterAxisSizingMode`, `layoutSizingHorizontal`, `layoutSizingVertical`, `layoutWrap`, `layoutAlign`, `layoutGrow`, `layoutPositioning`
+- **Text:** `characters`, `fontSize`, `fontName` (`{ "family", "style" }`), `fontFamily`, `fontStyle`, `lineHeight` (px, `"150%"`, `"AUTO"`), `letterSpacing` (px or `"2%"`), `textAlignHorizontal`, `textAlignVertical`, `textAutoResize`, `textCase`, `textDecoration`, `paragraphSpacing`
+
+Values use Figma's own names (for example `"layoutMode": "HORIZONTAL"`, `"textAlignHorizontal": "CENTER"`).
+`x`/`y` are relative to the containing frame. Text props apply to the whole text layer. A text layer
+whose font is not installed on this Mac cannot be edited. Nothing outside this list can be set, and
+no code is ever sent to the plugin.
+
+## Security
+
+- The relay listens on `localhost` only.
+- Clients must send a secret token. The relay creates it on first start in `figma-bridge/.bridge-token`
+  (readable only by you); the CLI reads it from there. Web pages open in your browser cannot read or
+  edit your file. Set `FIGMA_BRIDGE_TOKEN` to use your own token.
+- Plugin connections from web-page origins are refused.
+- Delete `.bridge-token` and restart the relay to make a new token.
+
+## Notes
+
+- The plugin must keep running; closing it disconnects (the relay reports `Figma plugin not connected`). Hiding the panel with **Hide** is fine.
+- `find` searches only the current page by default; add `--all-pages` for the whole file.
+- Default port is 3056. Change it with the `FIGMA_BRIDGE_PORT` environment variable, and also update
+  `PORT` in `plugin/ui.html` and `allowedDomains` in the manifest.
+- The relay listens on `localhost` only, so other devices on your network cannot read your files.
+- For properties that vary within a node the plugin API returns `figma.mixed`; these are filtered
+  out. Text nodes with mixed size/font get `font.mixed = true`, so don't treat the first
+  character's values as the whole node's.

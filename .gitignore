@@ -1,0 +1,20 @@
+# Secret token the relay creates on first start. Never commit it.
+.bridge-token
+
+# Generated dumps and exported images
+out/
+
+# Dependencies and build output
+node_modules/
+dist/
+
+# Environment files
+.env
+.env.*
+
+# OS / editor clutter
+.DS_Store
+.vscode/
+.idea/
+*.log
+*.bak
