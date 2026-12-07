@@ -641,7 +641,13 @@ async function runOps(ops, apply, ctx) {
     try {
       switch (o.op) {
         case 'set': {
-          const node = await resolve(o.node, 'node');
+          // { op:'set', node, props, child? } -> child: name of a descendant of node to set instead (first match)
+          let node = await resolve(o.node, 'node');
+          if (o.child != null && apply) {
+            const hit = 'findOne' in node ? node.findOne((n) => n.name === o.child) : null;
+            if (!hit) throw new Error('set: no child "' + o.child + '" inside ' + node.name);
+            node = hit;
+          }
           const changes = await applyProps(node, o.props, apply, ctx);
           results.push(Object.assign({ i: i + 1, op: 'set', changes: changes }, describe(node)));
           break;
@@ -1085,7 +1091,13 @@ async function runOps(ops, apply, ctx) {
         }
 
         case 'delete': {
-          const node = await resolve(o.node, 'node');
+          // { op:'delete', node, child? } -> child: name of a descendant of node to delete instead (first match)
+          let node = await resolve(o.node, 'node');
+          if (o.child != null && apply) {
+            const hit = 'findOne' in node ? node.findOne((n) => n.name === o.child) : null;
+            if (!hit) throw new Error('delete: no child "' + o.child + '" inside ' + node.name);
+            node = hit;
+          }
           checkRemovable(node);
           const d = describe(node);
           if (apply) { node.remove(); ctx.mutated = true; }
