@@ -617,6 +617,15 @@ async function runOps(ops, apply, ctx) {
   const refs = {};
   const results = [];
 
+  // child path: "Name" = first descendant with that name; ["A", "B"] = first "A", then first "B" inside it
+  const descend = (node, child) => {
+    for (const nm of Array.isArray(child) ? child : [child]) {
+      const hit = 'findOne' in node ? node.findOne((n) => n.name === nm) : null;
+      if (!hit) throw new Error('no child "' + nm + '" inside ' + node.name);
+      node = hit;
+    }
+    return node;
+  };
   const resolve = async (ref, what) => {
     if (ref == null || ref === '') throw new Error(what + ' is required');
     if (typeof ref === 'string' && ref[0] === '$') {
@@ -641,13 +650,9 @@ async function runOps(ops, apply, ctx) {
     try {
       switch (o.op) {
         case 'set': {
-          // { op:'set', node, props, child? } -> child: name of a descendant of node to set instead (first match)
+          // { op:'set', node, props, child? } -> child: descendant name or [name, ...] path (descend)
           let node = await resolve(o.node, 'node');
-          if (o.child != null && apply) {
-            const hit = 'findOne' in node ? node.findOne((n) => n.name === o.child) : null;
-            if (!hit) throw new Error('set: no child "' + o.child + '" inside ' + node.name);
-            node = hit;
-          }
+          if (o.child != null && apply) node = descend(node, o.child);
           const changes = await applyProps(node, o.props, apply, ctx);
           results.push(Object.assign({ i: i + 1, op: 'set', changes: changes }, describe(node)));
           break;
@@ -1029,8 +1034,10 @@ async function runOps(ops, apply, ctx) {
         }
 
         case 'retext': {
-          // { op:'retext', node, find, text, props?, all? } -> change TEXT layers inside node whose characters equal find
-          const root = await resolve(o.node, 'node');
+          // { op:'retext', node, find, text, props?, all?, child? } -> change TEXT layers inside node (or its child
+          // path, see descend) whose characters equal find
+          let root = await resolve(o.node, 'node');
+          if (o.child != null && apply) root = descend(root, o.child);
           if (o.find == null || o.text == null) throw new Error('retext needs find and text');
           let hits = [];
           if (!root.__dry) {
@@ -1091,13 +1098,9 @@ async function runOps(ops, apply, ctx) {
         }
 
         case 'delete': {
-          // { op:'delete', node, child? } -> child: name of a descendant of node to delete instead (first match)
+          // { op:'delete', node, child? } -> child: descendant name or [name, ...] path (descend)
           let node = await resolve(o.node, 'node');
-          if (o.child != null && apply) {
-            const hit = 'findOne' in node ? node.findOne((n) => n.name === o.child) : null;
-            if (!hit) throw new Error('delete: no child "' + o.child + '" inside ' + node.name);
-            node = hit;
-          }
+          if (o.child != null && apply) node = descend(node, o.child);
           checkRemovable(node);
           const d = describe(node);
           if (apply) { node.remove(); ctx.mutated = true; }
