@@ -334,7 +334,7 @@ async function exportOne(nodeId, opts) {
 
 const TEXT_PROPS = new Set([
   'characters', 'fontSize', 'fontName', 'fontFamily', 'fontStyle', 'textAlignHorizontal', 'textAlignVertical',
-  'textAutoResize', 'lineHeight', 'letterSpacing', 'textCase', 'textDecoration', 'paragraphSpacing',
+  'textAutoResize', 'lineHeight', 'letterSpacing', 'textCase', 'textDecoration', 'paragraphSpacing', 'leadingTrim',
 ]);
 
 // Assigned as-is; Figma validates the value.
@@ -346,7 +346,7 @@ const DIRECT_PROPS = new Set([
   'primaryAxisAlignItems', 'counterAxisAlignItems', 'primaryAxisSizingMode', 'counterAxisSizingMode',
   'layoutSizingHorizontal', 'layoutSizingVertical', 'layoutWrap', 'layoutAlign', 'layoutGrow', 'layoutPositioning',
   'characters', 'fontSize', 'textAlignHorizontal', 'textAlignVertical', 'textAutoResize', 'textCase',
-  'textDecoration', 'paragraphSpacing',
+  'textDecoration', 'paragraphSpacing', 'leadingTrim',
   'constraints', 'exportSettings', 'description', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight', 'strokesIncludedInLayout',
   'itemReverseZIndex', 'isMask', 'dashPattern', 'strokeCap', 'strokeJoin',
 ]);
@@ -1019,6 +1019,39 @@ async function runOps(ops, apply, ctx) {
           checkContainer(parent);
           if (apply) { insertInto(parent, node, o.index); ctx.mutated = true; }
           results.push(Object.assign({ i: i + 1, op: 'move', note: 'into "' + parent.name + '"' + (o.index != null ? ' at ' + o.index : '') }, describe(node)));
+          break;
+        }
+
+        case 'retext': {
+          // { op:'retext', node, find, text, props?, all? } -> change TEXT layers inside node whose characters equal find
+          const root = await resolve(o.node, 'node');
+          if (o.find == null || o.text == null) throw new Error('retext needs find and text');
+          let hits = [];
+          if (!root.__dry) {
+            const walk = (n) => { if (n.type === 'TEXT' && n.characters === String(o.find)) hits.push(n); if ('children' in n) for (const c of n.children) walk(c); };
+            walk(root);
+            if (!hits.length) throw new Error('retext: no text "' + o.find + '" inside ' + root.name);
+            if (!o.all) hits = hits.slice(0, 1);
+            for (const t of hits) await applyProps(t, Object.assign({ characters: String(o.text) }, o.props || {}), apply, ctx);
+          }
+          // "as" names the first changed text layer, e.g. to link it to a component property later in the request
+          if (o.as != null) remember(o, hits[0] || planned('TEXT', o.find));
+          results.push(Object.assign({ i: i + 1, op: 'retext', changes: [{ prop: o.find, to: o.text + (hits.length > 1 ? ' (x' + hits.length + ')' : '') }] }, describe(root)));
+          break;
+        }
+
+        case 'setin': {
+          // { op:'setin', node, name, props, all? } -> set props on descendants of node with this layer name
+          const root = await resolve(o.node, 'node');
+          let hits = [];
+          if (!root.__dry) {
+            const walk = (n) => { for (const c of ('children' in n ? n.children : [])) { if (c.name === o.name) hits.push(c); walk(c); } };
+            walk(root);
+            if (!hits.length) throw new Error('setin: no layer "' + o.name + '" inside ' + root.name);
+            if (!o.all) hits = hits.slice(0, 1);
+            for (const t of hits) await applyProps(t, o.props || {}, apply, ctx);
+          }
+          results.push(Object.assign({ i: i + 1, op: 'setin', changes: [{ prop: o.name, to: JSON.stringify(o.props) + (hits.length > 1 ? ' (x' + hits.length + ')' : '') }] }, describe(root)));
           break;
         }
 
