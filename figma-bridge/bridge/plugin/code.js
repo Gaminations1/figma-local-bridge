@@ -380,6 +380,7 @@ const CREATORS = {
   POLYGON: () => figma.createPolygon(),
   STAR: () => figma.createStar(),
   COMPONENT: () => figma.createComponent(),
+  SECTION: () => figma.createSection(),
 };
 
 const DEFAULT_FONT = { family: 'Inter', style: 'Regular' };
@@ -504,7 +505,7 @@ function checkApplies(node, k) {
   }
   if (node.__dry) return; // planned node: type-level check only
   if (k === 'width' || k === 'height') {
-    if (typeof node.resize !== 'function') throw new Error(k + ' cannot be set on ' + type);
+    if (typeof node.resize !== 'function' && typeof node.resizeWithoutConstraints !== 'function') throw new Error(k + ' cannot be set on ' + type);
     return;
   }
   if (k === 'padding') k = 'paddingTop';
@@ -574,8 +575,9 @@ async function applyProps(node, props, apply, ctx) {
   for (const k of keys) {
     if (k === 'fontName' || k === 'fontFamily' || k === 'fontStyle') continue;
     const v = conv[k];
-    if (k === 'width') node.resize(v, node.height);
-    else if (k === 'height') node.resize(node.width, v);
+    const rs = typeof node.resize === 'function' ? node.resize.bind(node) : node.resizeWithoutConstraints.bind(node);
+    if (k === 'width') rs(v, node.height);
+    else if (k === 'height') rs(node.width, v);
     else if (k === 'padding') {
       node.paddingTop = v[0]; node.paddingRight = v[1]; node.paddingBottom = v[2]; node.paddingLeft = v[3];
     } else node[k] = v;
@@ -598,7 +600,7 @@ function insertInto(parent, node, index) {
 
 function checkContainer(parent) {
   if (parent.__dry) {
-    if (['FRAME', 'COMPONENT'].indexOf(parent.type) < 0) throw new Error(parent.type + ' cannot contain layers');
+    if (['FRAME', 'COMPONENT', 'SECTION'].indexOf(parent.type) < 0) throw new Error(parent.type + ' cannot contain layers');
     return;
   }
   if (typeof parent.appendChild !== 'function') throw new Error(parent.type + ' "' + parent.name + '" cannot contain layers');
@@ -921,6 +923,22 @@ async function runOps(ops, apply, ctx) {
           walk(root);
           changes.push({ prop: 'usage', to: { root: root.id, nodes: total, usingStyles: styled, usingVariables: bound } });
           results.push({ i: i + 1, op: 'libinfo', id: root.id, name: root.name, type: root.type, changes: changes });
+          break;
+        }
+
+        case 'children': {
+          // read-only: direct children of o.node (default: current page) with page-absolute boxes
+          const root = o.node ? await figma.getNodeByIdAsync(o.node) : figma.currentPage;
+          if (!root || !('children' in root)) throw new Error('node has no children: ' + o.node);
+          const changes = root.children.map((c) => {
+            const b = c.absoluteBoundingBox || { x: c.x, y: c.y, width: c.width, height: c.height };
+            const rb = c.absoluteRenderBounds;
+            return { prop: c.id, to: { name: c.name, type: c.type, x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.width), h: Math.round(b.height),
+              relX: Math.round(c.x), relY: Math.round(c.y), visible: c.visible, locked: c.locked,
+              exports: (c.exportSettings || []).map((e) => e.format + '@' + (e.constraint ? e.constraint.value : 1) + (e.suffix ? ':' + e.suffix : '')),
+              kids: 'children' in c ? c.children.length : 0, render: rb ? [Math.round(rb.x), Math.round(rb.y), Math.round(rb.width), Math.round(rb.height)] : null } };
+          });
+          results.push({ i: i + 1, op: 'children', id: root.id, name: root.name, type: root.type, changes: changes });
           break;
         }
 
