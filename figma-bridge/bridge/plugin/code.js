@@ -275,7 +275,12 @@ async function exportOne(nodeId, opts) {
       throw new Error('Dev Mode is read-only: cannot temporarily show hidden node ' + nodeId + ' (hidden layers: '
         + hidden.map((n) => n.name).join(' / ') + '); the export would be blank. Use a file you can edit.');
     }
-    for (const n of hidden) { n.visible = true; toggled.push(n); }
+    // remember a variable bound to `visible`: setting the property directly would drop the binding
+    for (const n of hidden) {
+      const bv = n.boundVariables && n.boundVariables.visible;
+      toggled.push({ n: n, varId: bv ? bv.id : null });
+      n.visible = true;
+    }
   }
   try {
     const bytes = await node.exportAsync(settings);
@@ -292,7 +297,10 @@ async function exportOne(nodeId, opts) {
       base64: figma.base64Encode(bytes),
     };
   } finally {
-    for (const n of toggled) n.visible = false;
+    for (const t of toggled) {
+      const v = t.varId ? await figma.variables.getVariableByIdAsync(t.varId) : null;
+      if (v) t.n.setBoundVariable('visible', v); else t.n.visible = false;
+    }
   }
 }
 
@@ -314,6 +322,14 @@ async function exportOne(nodeId, opts) {
 //   { op: 'group',     nodes, name?, as? }
 //   { op: 'delete',    node }
 //   { op: 'select',    nodes }                                  select + zoom to nodes
+//   { op: 'recolor',   node, map:{ '#hex':'#hex' } }             swap colours in fills/strokes/effects of a subtree
+//   { op: 'component', node, props?, as? }                       turn an existing layer into a component (in place)
+//   { op: 'variants',  nodes, parent?, props?, as? }             combine components into a component set
+//   { op: 'variables', collection, modes:[..], vars:[{ name, type:'COLOR'|'FLOAT'|'STRING'|'BOOLEAN', values:{ mode: v } }] }
+//   { op: 'bind',      node, colors?:{ '#hex': 'var name' }, fields?:{ prop: 'var name' }, collection, deep? }
+//   { op: 'mode',      node, collection, mode }                  explicit variable mode for a frame / instance
+//   { op: 'prop',      node, name, type:'TEXT'|'BOOLEAN'|'INSTANCE_SWAP'|'VARIANT', value, link?:[{ node, field }] }
+//   { op: 'setprops',  node, values:{ name: value } }            set component properties on an instance
 // A node is an id ("12:34") or "$name" for a node created earlier in the same request with `as`.
 
 const TEXT_PROPS = new Set([
@@ -331,12 +347,29 @@ const DIRECT_PROPS = new Set([
   'layoutSizingHorizontal', 'layoutSizingVertical', 'layoutWrap', 'layoutAlign', 'layoutGrow', 'layoutPositioning',
   'characters', 'fontSize', 'textAlignHorizontal', 'textAlignVertical', 'textAutoResize', 'textCase',
   'textDecoration', 'paragraphSpacing',
+  'constraints', 'exportSettings', 'description', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight', 'strokesIncludedInLayout',
+  'itemReverseZIndex', 'isMask', 'dashPattern', 'strokeCap', 'strokeJoin',
 ]);
 
 const SPECIAL_PROPS = new Set([
   'fills', 'strokes', 'effects', 'lineHeight', 'letterSpacing', 'padding', 'width', 'height',
   'fontName', 'fontFamily', 'fontStyle',
 ]);
+
+async function getCollection(name, apply, create) {
+  if (!name) throw new Error('collection name required');
+  const all = await figma.variables.getLocalVariableCollectionsAsync();
+  let col = all.find((c) => c.name === name);
+  if (!col && create && apply) col = figma.variables.createVariableCollection(name);
+  return col || null;
+}
+
+async function localVars(col) {
+  const out = {};
+  const all = await figma.variables.getLocalVariablesAsync();
+  for (const v of all) if (v.variableCollectionId === col.id) out[v.name] = v;
+  return out;
+}
 
 const CREATORS = {
   FRAME: () => figma.createFrame(),
@@ -382,6 +415,11 @@ function toPaints(v) {
           return { position: s.pos, color: { r: c.color.r, g: c.color.g, b: c.color.b, a: c.alpha } };
         }),
       };
+    }
+    // Image from local file: the CLI reads {type:'IMAGE', file} and sends the bytes as base64 in `bytes`.
+    if (p && p.type === 'IMAGE' && typeof p.bytes === 'string') {
+      const img = figma.createImage(figma.base64Decode(p.bytes));
+      return { type: 'IMAGE', imageHash: img.hash, scaleMode: p.scaleMode || 'FILL', visible: p.visible !== false };
     }
     if (p && typeof p.type === 'string') return p;
     throw new Error('bad paint: ' + JSON.stringify(p));
@@ -627,6 +665,24 @@ async function runOps(ops, apply, ctx) {
           break;
         }
 
+        case 'svg': {
+          // { op:'svg', parent, index?, svg:'<svg ...>', props?, as? } -> editable vector frame from SVG markup
+          if (typeof o.svg !== 'string' || o.svg.indexOf('<svg') < 0) throw new Error('svg: give SVG markup in "svg"');
+          const parent = o.parent != null ? await resolve(o.parent, 'parent') : figma.currentPage;
+          checkContainer(parent);
+          let node;
+          if (!apply) node = planned('FRAME', o.props && o.props.name);
+          else {
+            node = figma.createNodeFromSvg(o.svg);
+            ctx.mutated = true;
+            insertInto(parent, node, o.index);
+          }
+          const changes = await applyProps(node, o.props, apply, ctx);
+          remember(o, node);
+          results.push(Object.assign({ i: i + 1, op: 'svg', changes: changes, note: 'in "' + parent.name + '"' }, describe(node)));
+          break;
+        }
+
         case 'instance': {
           const parent = o.parent != null ? await resolve(o.parent, 'parent') : figma.currentPage;
           checkContainer(parent);
@@ -650,6 +706,271 @@ async function runOps(ops, apply, ctx) {
           const changes = await applyProps(node, o.props, apply, ctx);
           remember(o, node);
           results.push(Object.assign({ i: i + 1, op: 'instance', changes: changes, note: 'in "' + parent.name + '"' }, describe(node)));
+          break;
+        }
+
+        case 'recolor': {
+          // { op:'recolor', node, map:{ '#RRGGBB': '#RRGGBB' } } swaps SOLID colours and gradient stop colours in fills
+          // and strokes, and shadow colours in effects, of the whole subtree, keeping opacity, gradient direction and every other property.
+          const root = await resolve(o.node, 'node');
+          const map = {};
+          for (const k in (o.map || {})) map[String(k).replace(/^#/, '').toUpperCase()] = parseColor(o.map[k]).color;
+          const key = (c) => toHex(c).replace(/^#/, '').slice(0, 6).toUpperCase();
+          const swap = (paints) => {
+            let changed = false;
+            const out = paints.map((p) => {
+              if (p.type === 'SOLID' && map[key(p.color)]) { changed = true; return Object.assign({}, p, { color: map[key(p.color)] }); }
+              if (p.type && p.type.indexOf('GRADIENT') === 0 && p.gradientStops) {
+                let hit = false;
+                const stops = p.gradientStops.map((st) => {
+                  const m = map[key(st.color)];
+                  if (!m) return st;
+                  hit = true;
+                  return Object.assign({}, st, { color: { r: m.r, g: m.g, b: m.b, a: st.color.a } });
+                });
+                if (hit) { changed = true; return Object.assign({}, p, { gradientStops: stops }); }
+              }
+              return p;
+            });
+            return changed ? out : null;
+          };
+          let count = 0;
+          const walk = (n) => {
+            for (const prop of ['fills', 'strokes']) {
+              if (prop in n && Array.isArray(n[prop])) {
+                const r = swap(n[prop]);
+                if (r) { count++; if (apply) n[prop] = r; }
+              }
+            }
+            if ('effects' in n && Array.isArray(n.effects) && n.effects.some((e) => e.color && map[key(e.color)])) {
+              count++;
+              if (apply) n.effects = n.effects.map((e) => {
+                const m = e.color && map[key(e.color)];
+                return m ? Object.assign({}, e, { color: { r: m.r, g: m.g, b: m.b, a: e.color.a } }) : e;
+              });
+            }
+            if ('children' in n) n.children.forEach(walk);
+          };
+          walk(root);
+          if (apply && count) ctx.mutated = true;
+          results.push(Object.assign({ i: i + 1, op: 'recolor', changes: [{ prop: 'paint lists recoloured', to: count }] }, describe(root)));
+          break;
+        }
+
+        case 'component': {
+          const src = await resolve(o.node, 'node');
+          let node = src;
+          if (apply) {
+            if (src.type === 'COMPONENT') node = src;
+            else { node = figma.createComponentFromNode(src); ctx.mutated = true; }
+          } else node = planned('COMPONENT', src.name);
+          const changes = await applyProps(node, o.props, apply, ctx);
+          remember(o, node);
+          results.push(Object.assign({ i: i + 1, op: 'component', changes: changes }, describe(node)));
+          break;
+        }
+
+        case 'variants': {
+          const nodes = [];
+          for (const n of o.nodes || []) nodes.push(await resolve(n, 'node'));
+          if (nodes.length < 1) throw new Error('variants needs at least one component');
+          for (const n of nodes) if (!n.__dry && n.type !== 'COMPONENT') throw new Error(n.id + ' is ' + n.type + ', not a COMPONENT');
+          const parent = o.parent != null ? await resolve(o.parent, 'parent') : nodes[0].parent;
+          let node;
+          if (apply) { node = figma.combineAsVariants(nodes, parent); ctx.mutated = true; }
+          else node = planned('COMPONENT_SET', o.props && o.props.name);
+          const changes = await applyProps(node, o.props, apply, ctx);
+          remember(o, node);
+          results.push(Object.assign({ i: i + 1, op: 'variants', changes: changes }, describe(node)));
+          break;
+        }
+
+        case 'variables': {
+          const col = await getCollection(o.collection, apply, true);
+          const modeIds = {};
+          const wanted = o.modes || [];
+          if (apply) {
+            wanted.forEach((m, mi) => {
+              let mode = col.modes.find((x) => x.name === m);
+              if (!mode) {
+                if (mi === 0 && col.modes.length === 1 && !wanted.includes(col.modes[0].name)) { col.renameMode(col.modes[0].modeId, m); mode = { modeId: col.modes[0].modeId, name: m }; }
+                else { const id = col.addMode(m); mode = { modeId: id, name: m }; }
+              }
+              modeIds[m] = mode.modeId;
+            });
+            col.modes.forEach((m) => { modeIds[m.name] = m.modeId; });
+          }
+          const existing = apply ? await localVars(col) : {};
+          let made = 0, updated = 0;
+          for (const v of o.vars || []) {
+            const type = String(v.type || 'COLOR').toUpperCase();
+            if (!apply) continue;
+            let variable = existing[v.name];
+            if (!variable) { variable = figma.variables.createVariable(v.name, col, type); made++; } else updated++;
+            if (v.scopes) variable.scopes = v.scopes;
+            for (const m in (v.values || {})) {
+              if (!(m in modeIds)) throw new Error('variable ' + v.name + ': unknown mode ' + m);
+              let val = v.values[m];
+              if (type === 'COLOR') { const c = parseColor(val); val = { r: c.color.r, g: c.color.g, b: c.color.b, a: c.alpha }; }
+              variable.setValueForMode(modeIds[m], val);
+            }
+          }
+          if (apply) ctx.mutated = true;
+          results.push({ i: i + 1, op: 'variables', id: apply ? col.id : '(new)', name: o.collection, type: 'VARIABLE_COLLECTION',
+            changes: [{ prop: 'modes', to: wanted.join(', ') }, { prop: 'variables created / updated', to: made + ' / ' + updated }] });
+          break;
+        }
+
+        case 'bind': {
+          const root = await resolve(o.node, 'node');
+          const col = await getCollection(o.collection, apply, false);
+          const vars = col ? await localVars(col) : {};
+          const want = (name) => { const v = vars[name]; if (!v) throw new Error('no variable "' + name + '" in ' + o.collection); return v; };
+          const cmap = {};
+          for (const k in (o.colors || {})) cmap[String(k).replace(/^#/, '').toUpperCase()] = o.colors[k];
+          const key = (c) => toHex(c).replace(/^#/, '').slice(0, 6).toUpperCase();
+          let count = 0;
+          const bindPaints = (n, prop) => {
+            if (!(prop in n) || !Array.isArray(n[prop])) return;
+            let hit = false;
+            const out = n[prop].map((p) => {
+              if (p.type === 'SOLID' && cmap[key(p.color)]) {
+                hit = true;
+                return apply ? figma.variables.setBoundVariableForPaint(p, 'color', want(cmap[key(p.color)])) : p;
+              }
+              if (p.type && p.type.indexOf('GRADIENT') === 0 && p.gradientStops && p.gradientStops.some((st) => cmap[key(st.color)] && !(st.color.a < 0.99))) {
+                hit = true;
+                if (!apply) return p;
+                const stops = p.gradientStops.map((st) => {
+                  const name = cmap[key(st.color)];
+                  // a variable carries its own alpha: binding a translucent stop would make it opaque, so leave it raw
+                  if (!name || (st.color.a !== undefined && st.color.a < 0.99)) return st;
+                  return { position: st.position, color: st.color, boundVariables: { color: figma.variables.createVariableAlias(want(name)) } };
+                });
+                return Object.assign({}, p, { gradientStops: stops });
+              }
+              return p;
+            });
+            if (hit) { count++; if (apply) n[prop] = out; }
+          };
+          const bindEffects = (n) => {
+            if (!('effects' in n) || !Array.isArray(n.effects) || !n.effects.some((e) => e.color && cmap[key(e.color)] && !(e.color.a < 0.99))) return;
+            count++;
+            if (apply) n.effects = n.effects.map((e) => (e.color && cmap[key(e.color)] && !(e.color.a < 0.99)
+              ? figma.variables.setBoundVariableForEffect(e, 'color', want(cmap[key(e.color)])) : e));
+          };
+          const walk = (n) => {
+            bindPaints(n, 'fills'); bindPaints(n, 'strokes'); bindEffects(n);
+            for (const f in (o.fields || {})) {
+              if (n === root || o.deepFields) {
+                if (!(f in n) && !n.__dry) throw new Error(f + ' does not apply to ' + n.type);
+                count++;
+                if (apply) n.setBoundVariable(f, want(o.fields[f]));
+              }
+            }
+            // nested instances take their colours from their own main component: never override them here
+            if (o.deep !== false && 'children' in n && (n === root || n.type !== 'INSTANCE')) n.children.forEach(walk);
+          };
+          walk(root);
+          if (apply && count) ctx.mutated = true;
+          results.push(Object.assign({ i: i + 1, op: 'bind', changes: [{ prop: 'bindings', to: count }] }, describe(root)));
+          break;
+        }
+
+        case 'readvars': {
+          // read-only: every variable of a collection with its value per mode (colours as #RRGGBB[AA])
+          const col = await getCollection(o.collection, false, false);
+          if (!col) throw new Error('no variable collection "' + o.collection + '"');
+          const vars = await localVars(col);
+          const hx = (x) => Math.round(x * 255).toString(16).padStart(2, '0').toUpperCase();
+          const changes = [{ prop: 'modes', to: col.modes.map((m) => m.name).join(', ') }];
+          for (const name of Object.keys(vars).sort()) {
+            const v = vars[name], vals = {};
+            for (const m of col.modes) {
+              const val = v.valuesByMode[m.modeId];
+              vals[m.name] = val && typeof val === 'object' && 'r' in val
+                ? '#' + hx(val.r) + hx(val.g) + hx(val.b) + (val.a !== undefined && val.a < 1 ? hx(val.a) : '')
+                : val && val.type === 'VARIABLE_ALIAS' ? 'alias:' + val.id : val;
+            }
+            changes.push({ prop: name, to: vals });
+          }
+          results.push({ i: i + 1, op: 'readvars', id: col.id, name: o.collection, type: 'VARIABLE_COLLECTION', changes: changes });
+          break;
+        }
+
+        case 'libinfo': {
+          // read-only: local variable collections, local styles, and how many nodes under o.node (default: current page)
+          // use a style or a bound variable
+          const hx = (x) => Math.round(x * 255).toString(16).padStart(2, '0').toUpperCase();
+          const col2hex = (c) => '#' + hx(c.r) + hx(c.g) + hx(c.b);
+          const changes = [];
+          const cols = await figma.variables.getLocalVariableCollectionsAsync();
+          const allVars = await figma.variables.getLocalVariablesAsync();
+          for (const c of cols) changes.push({ prop: 'collection', to: { id: c.id, name: c.name, modes: c.modes.map((m) => m.name), variables: allVars.filter((v) => v.variableCollectionId === c.id).length } });
+          for (const s of await figma.getLocalPaintStylesAsync()) changes.push({ prop: 'paintStyle', to: { id: s.id, name: s.name, paints: s.paints.map((p) => p.type === 'SOLID' ? col2hex(p.color) + (p.opacity < 1 ? '@' + p.opacity.toFixed(2) : '') : p.type) } });
+          for (const s of await figma.getLocalTextStylesAsync()) changes.push({ prop: 'textStyle', to: { id: s.id, name: s.name, font: s.fontName, size: s.fontSize, lineHeight: s.lineHeight, letterSpacing: s.letterSpacing } });
+          for (const s of await figma.getLocalEffectStylesAsync()) changes.push({ prop: 'effectStyle', to: { id: s.id, name: s.name, effects: s.effects.map((e) => e.type) } });
+          const root = o.node ? await figma.getNodeByIdAsync(o.node) : figma.currentPage;
+          let styled = 0, bound = 0, total = 0;
+          const walk = (n) => {
+            total++;
+            if (n.fillStyleId || n.strokeStyleId || n.effectStyleId || n.textStyleId) styled++;
+            if (n.boundVariables && Object.keys(n.boundVariables).length) bound++;
+            if ('children' in n) for (const ch of n.children) walk(ch);
+          };
+          walk(root);
+          changes.push({ prop: 'usage', to: { root: root.id, nodes: total, usingStyles: styled, usingVariables: bound } });
+          results.push({ i: i + 1, op: 'libinfo', id: root.id, name: root.name, type: root.type, changes: changes });
+          break;
+        }
+
+        case 'mode': {
+          const node = await resolve(o.node, 'node');
+          const col = await getCollection(o.collection, apply, false);
+          if (apply) {
+            if (!col) throw new Error('no variable collection "' + o.collection + '"');
+            const m = col.modes.find((x) => x.name === o.mode);
+            if (!m) throw new Error('collection ' + o.collection + ' has no mode ' + o.mode);
+            node.setExplicitVariableModeForCollection(col, m.modeId);
+            ctx.mutated = true;
+          }
+          results.push(Object.assign({ i: i + 1, op: 'mode', changes: [{ prop: o.collection, to: o.mode }] }, describe(node)));
+          break;
+        }
+
+        case 'prop': {
+          const node = await resolve(o.node, 'node');
+          let key = '(planned)';
+          if (apply) {
+            if (node.type !== 'COMPONENT' && node.type !== 'COMPONENT_SET') throw new Error('prop needs a COMPONENT or COMPONENT_SET');
+            const defs = node.componentPropertyDefinitions || {};
+            key = Object.keys(defs).find((k) => k.split('#')[0] === o.name);
+            if (!key) key = node.addComponentProperty(o.name, String(o.type || 'TEXT').toUpperCase(), o.value);
+            for (const l of o.link || []) {
+              const t = await resolve(l.node, 'node');
+              t.componentPropertyReferences = Object.assign({}, t.componentPropertyReferences || {}, { [l.field]: key });
+            }
+            ctx.mutated = true;
+          }
+          results.push(Object.assign({ i: i + 1, op: 'prop', changes: [{ prop: o.name, to: key }] }, describe(node)));
+          break;
+        }
+
+        case 'setprops': {
+          const node = await resolve(o.node, 'node');
+          if (apply) {
+            if (node.type !== 'INSTANCE') throw new Error('setprops needs an INSTANCE');
+            const defs = node.componentProperties || {};
+            const vals = {};
+            for (const name in (o.values || {})) {
+              const k = Object.keys(defs).find((x) => x === name || x.split('#')[0] === name);
+              if (!k) throw new Error('instance has no property ' + name + ' (has ' + Object.keys(defs).join(', ') + ')');
+              vals[k] = o.values[name];
+            }
+            node.setProperties(vals);
+            ctx.mutated = true;
+          }
+          results.push(Object.assign({ i: i + 1, op: 'setprops', changes: Object.keys(o.values || {}).map((k) => ({ prop: k, to: o.values[k] })) }, describe(node)));
           break;
         }
 
@@ -680,6 +1001,18 @@ async function runOps(ops, apply, ctx) {
           checkContainer(parent);
           if (apply) { insertInto(parent, node, o.index); ctx.mutated = true; }
           results.push(Object.assign({ i: i + 1, op: 'move', note: 'into "' + parent.name + '"' + (o.index != null ? ' at ' + o.index : '') }, describe(node)));
+          break;
+        }
+
+        case 'rescale': {
+          // { op:'rescale', node, scale } -> proportional scale of the layer and everything inside (strokes, effects, text)
+          const node = await resolve(o.node, 'node');
+          const k = Number(o.scale);
+          if (!(k > 0)) throw new Error('rescale: scale must be a positive number');
+          if (!node.__dry && !('rescale' in node)) throw new Error('rescale does not apply to ' + node.type);
+          const from = describe(node);
+          if (apply) { node.rescale(k); ctx.mutated = true; }
+          results.push(Object.assign({ i: i + 1, op: 'rescale', changes: [{ prop: 'scale', to: k }] }, from));
           break;
         }
 
@@ -725,7 +1058,7 @@ async function runOps(ops, apply, ctx) {
         }
 
         default:
-          throw new Error('unknown op ' + JSON.stringify(o.op) + ' (use set, create, instance, duplicate, move, group, delete, select)');
+          throw new Error('unknown op ' + JSON.stringify(o.op) + ' (use set, create, instance, duplicate, move, group, delete, select, recolor, component, variants, variables, bind, mode, prop, setprops)');
       }
     } catch (e) {
       throw new Error('operation #' + (i + 1) + ' (' + o.op + '): ' + String((e && e.message) || e));

@@ -50,7 +50,9 @@ Editing (preview only unless --apply):
   bun bridge/cli.ts edit   --file <ops.json> | --json '<ops>'   [--apply]
   bun bridge/cli.ts set    --node <id> --props '{"opacity":0.5}' [--apply]
   bun bridge/cli.ts text   --node <id> --text "New text"          [--apply]
-  bun bridge/cli.ts delete --node <id>                            [--apply]`;
+  bun bridge/cli.ts delete --node <id>                            [--apply]
+
+Images: in fills/strokes use {"type":"IMAGE","file":"<path.png>","scaleMode":"FIT|FILL|TILE"}.`;
 
 if (!cmd || flags.help) { console.log(USAGE); process.exit(cmd ? 0 : 1); }
 
@@ -97,15 +99,42 @@ function parseJson(text: string, what: string) {
   }
 }
 
+// Image paints from local files: {"type":"IMAGE","file":"pics/a.png","scaleMode":"FIT"} in fills/strokes.
+// The CLI reads the file and sends its bytes (base64) so the plugin can call figma.createImage.
+function inlineImageFiles(ops: any) {
+  if (!Array.isArray(ops)) return ops;
+  for (const op of ops) {
+    const props = op && op.props;
+    if (!props) continue;
+    for (const k of ['fills', 'strokes']) {
+      const v = props[k];
+      const list = Array.isArray(v) ? v : v ? [v] : [];
+      for (const p of list) {
+        if (p && p.type === 'IMAGE' && typeof p.file === 'string') {
+          const f = resolve(process.cwd(), p.file);
+          if (!existsSync(f)) { console.error(`Image file not found: ${f}`); process.exit(1); }
+          p.bytes = readFileSync(f).toString('base64');
+          delete p.file;
+          p.__file = f;
+        }
+      }
+    }
+  }
+  return ops;
+}
+
+// Keep base64 out of the printed change list.
+const redact = (v: any) => JSON.stringify(v, (k, x) => (k === 'bytes' ? `<${Math.round((x.length * 3) / 4 / 1024)} KB>` : x));
+
 async function runEdit(ops: any) {
   const apply = !!flags.apply;
-  const r = await call('edit', { ops, apply });
+  const r = await call('edit', { ops: inlineImageFiles(ops), apply });
   for (const it of r.results) {
     const label = it.name !== undefined ? `${it.type} "${it.name}"` : '';
     console.log(`  #${it.i} ${String(it.op).padEnd(9)} ${String(it.id).padEnd(14)} ${label}${it.note ? '  · ' + it.note : ''}`);
     for (const c of it.changes || []) {
       const from = c.from === undefined ? '' : `${JSON.stringify(c.from)} → `;
-      console.log(`       ${c.prop}: ${from}${JSON.stringify(c.to)}`);
+      console.log(`       ${c.prop}: ${from}${redact(c.to)}`);
     }
   }
   console.log(r.applied
