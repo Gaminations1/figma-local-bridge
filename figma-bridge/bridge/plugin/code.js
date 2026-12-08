@@ -435,7 +435,7 @@ function toEffects(v) {
     if (!e || typeof e.type !== 'string') throw new Error('bad effect: ' + JSON.stringify(e));
     if (e.type === 'DROP_SHADOW' || e.type === 'INNER_SHADOW') {
       const c = parseColor(e.color || '#000000');
-      return {
+      const fx = {
         type: e.type,
         color: { r: c.color.r, g: c.color.g, b: c.color.b, a: e.opacity !== undefined ? e.opacity : c.alpha },
         offset: e.offset || { x: 0, y: 4 },
@@ -444,6 +444,9 @@ function toEffects(v) {
         visible: e.visible !== false,
         blendMode: e.blendMode || 'NORMAL',
       };
+      // drop shadows on translucent layers: false keeps the shadow from tinting through the fill
+      if (e.type === 'DROP_SHADOW' && e.showShadowBehindNode !== undefined) fx.showShadowBehindNode = !!e.showShadowBehindNode;
+      return fx;
     }
     if (e.type === 'LAYER_BLUR' || e.type === 'BACKGROUND_BLUR') {
       return { type: e.type, radius: e.radius !== undefined ? e.radius : 4, visible: e.visible !== false };
@@ -617,10 +620,14 @@ async function runOps(ops, apply, ctx) {
   const refs = {};
   const results = [];
 
-  // child path: "Name" = first descendant with that name; ["A", "B"] = first "A", then first "B" inside it
+  // child path: "Name" = first descendant with that name; ["A", "B"] = first "A", then first "B" inside it;
+  // ">Name" = direct child only (when a deeper layer has the same name)
   const descend = (node, child) => {
-    for (const nm of Array.isArray(child) ? child : [child]) {
-      const hit = 'findOne' in node ? node.findOne((n) => n.name === nm) : null;
+    for (const raw of Array.isArray(child) ? child : [child]) {
+      const direct = typeof raw === 'string' && raw[0] === '>';
+      const nm = direct ? raw.slice(1) : raw;
+      const hit = direct ? ('children' in node ? node.children.find((n) => n.name === nm) || null : null)
+        : ('findOne' in node ? node.findOne((n) => n.name === nm) : null);
       if (!hit) throw new Error('no child "' + nm + '" inside ' + node.name);
       node = hit;
     }
@@ -652,7 +659,14 @@ async function runOps(ops, apply, ctx) {
         case 'set': {
           // { op:'set', node, props, child? } -> child: descendant name or [name, ...] path (descend)
           let node = await resolve(o.node, 'node');
-          if (o.child != null && apply) node = descend(node, o.child);
+          if (o.child != null) {
+            // dry run: a node planned earlier in the batch has no real children yet, so check the child at apply time
+            try { node = descend(node, o.child); } catch (e) {
+              if (apply) throw e;
+              results.push({ i: i + 1, op: 'set', child: o.child, note: 'child checked at apply' });
+              break;
+            }
+          }
           const changes = await applyProps(node, o.props, apply, ctx);
           results.push(Object.assign({ i: i + 1, op: 'set', changes: changes }, describe(node)));
           break;
@@ -986,7 +1000,9 @@ async function runOps(ops, apply, ctx) {
         }
 
         case 'setprops': {
-          const node = await resolve(o.node, 'node');
+          // { op:'setprops', node, values, child? } -> child: nested instance inside node (descend path)
+          let node = await resolve(o.node, 'node');
+          if (apply && o.child != null) node = descend(node, o.child);
           if (apply) {
             if (node.type !== 'INSTANCE') throw new Error('setprops needs an INSTANCE');
             const defs = node.componentProperties || {};
@@ -1026,7 +1042,9 @@ async function runOps(ops, apply, ctx) {
         case 'move': {
           const node = await resolve(o.node, 'node');
           checkRemovable(node);
-          const parent = await resolve(o.parent, 'parent');
+          // { op:'move', node, parent, index?, parentChild? } -> parentChild: descendant of parent to move into (descend)
+          let parent = await resolve(o.parent, 'parent');
+          if (o.parentChild != null && (apply || 'findOne' in parent)) parent = descend(parent, o.parentChild);
           checkContainer(parent);
           if (apply) { insertInto(parent, node, o.index); ctx.mutated = true; }
           results.push(Object.assign({ i: i + 1, op: 'move', note: 'into "' + parent.name + '"' + (o.index != null ? ' at ' + o.index : '') }, describe(node)));
