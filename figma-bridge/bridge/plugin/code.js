@@ -324,7 +324,8 @@ async function exportOne(nodeId, opts) {
 //   { op: 'select',    nodes }                                  select + zoom to nodes
 //   { op: 'recolor',   node, map:{ '#hex':'#hex' } }             swap colours in fills/strokes/effects of a subtree
 //   { op: 'component', node, props?, as? }                       turn an existing layer into a component (in place)
-//   { op: 'variants',  nodes, parent?, props?, as? }             combine components into a component set
+//   { op: 'variants',  nodes, parent?, props?, padding?, as? }   combine components into a component set
+//                                                                (padding: px between variants and the set edge)
 //   { op: 'variables', collection, modes:[..], vars:[{ name, type:'COLOR'|'FLOAT'|'STRING'|'BOOLEAN', values:{ mode: v } }] }
 //   { op: 'bind',      node, colors?:{ '#hex': 'var name' }, fields?:{ prop: 'var name' }, collection, deep? }
 //   { op: 'mode',      node, collection, mode }                  explicit variable mode for a frame / instance
@@ -806,9 +807,21 @@ async function runOps(ops, apply, ctx) {
           let node;
           if (apply) { node = figma.combineAsVariants(nodes, parent); ctx.mutated = true; }
           else node = planned('COMPONENT_SET', o.props && o.props.name);
+          // padding: inset the variants so the set's (dashed) outline does not touch them
+          const pad = o.padding != null ? Number(o.padding) : 0;
+          if (apply && pad > 0 && node.layoutMode === 'NONE') {
+            let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+            for (const c of node.children) {
+              minx = Math.min(minx, c.x); miny = Math.min(miny, c.y);
+              maxx = Math.max(maxx, c.x + c.width); maxy = Math.max(maxy, c.y + c.height);
+            }
+            const dx = pad - minx, dy = pad - miny;
+            for (const c of node.children) { c.x += dx; c.y += dy; }
+            node.resizeWithoutConstraints(maxx + dx + pad, maxy + dy + pad);
+          }
           const changes = await applyProps(node, o.props, apply, ctx);
           remember(o, node);
-          results.push(Object.assign({ i: i + 1, op: 'variants', changes: changes }, describe(node)));
+          results.push(Object.assign({ i: i + 1, op: 'variants', changes: changes, padding: pad || undefined }, describe(node)));
           break;
         }
 
