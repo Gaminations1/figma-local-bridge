@@ -66,8 +66,17 @@ bun bridge/cli.ts find --name Header --type FRAME         # search by name/type
 bun bridge/cli.ts find --text "Sign in" --all-pages       # search text across the whole file
 bun bridge/cli.ts sel --depth 3                           # read the layer selected in Figma
 bun bridge/cli.ts export --node 104:5528 --out out/raw/card.png --scale 2
+bun bridge/cli.ts export --node 7088:34486 --out out/raw/anim.png --time 1.5      # one moment of the animation
+bun bridge/cli.ts export --node 7088:34486 --out out/raw/anim.png --time 0,2,4,6  # anim_t0.png, anim_t2.png, ...
 bun bridge/cli.ts batch --manifest out/raw/cards.json     # export many in one round trip
 ```
+
+A plain export renders the static design (keyframe tracks are ignored). `--time` renders the
+animation at that moment instead: the plugin copies the node, bakes every animated layer's
+OPACITY / SCALE / ROTATION / TRANSLATION value at that time into the copy, exports it and deletes it
+(copy and delete are one undo step, so nothing is left behind). Scale and rotation are applied around
+each layer's centre, and only the exported node's own animated descendants are baked (not animations
+on its ancestors). Other animated properties are listed as "not baked".
 
 `dump` output has the same fields as a REST dump: `id/name/type/x/y/w/h/depth/font/fills/
 effects/layout/exportSettings/renderBounds`, in depth-first order.
@@ -100,7 +109,17 @@ view-only files are read-only).
 
 **Every edit is a preview unless you add `--apply`.** The plugin always validates the whole request
 first; if anything is wrong, nothing changes. With `--apply`, everything in one request becomes a
-single undo step, so **Cmd+Z** in Figma reverts it.
+single undo step, so **Cmd+Z** in Figma reverts it. **Keyframe changes are the exception:** Figma does
+not record them in its undo history, so Cmd+Z does not revert them (the CLI says so when a request
+changed keyframes).
+
+If an op still fails half-way through an apply, the plugin puts back the keyframes it changed and
+undoes its other changes; it never calls undo when only keyframes changed (that would revert the
+*previous* request).
+
+Groups: Figma can shift the other layers of a group while an edit changes the group's bounds. After
+each op the plugin checks the layers of the outermost group around it and moves back any layer the
+op did not mean to move (the result notes "kept N grouped layer(s) in place").
 
 ```bash
 bun bridge/cli.ts set    --node 12:34 --props '{"opacity":0.5,"fills":"#FF8800"}' --apply
@@ -117,8 +136,8 @@ bun bridge/cli.ts edit   --json '[{"op":"set","node":"12:34","props":{"visible":
 | `set` | `node`, `props` | Change properties |
 | `create` | `type`, `parent?`, `index?`, `props?`, `as?` | New `FRAME` `RECTANGLE` `ELLIPSE` `TEXT` `LINE` `POLYGON` `STAR` `COMPONENT` |
 | `instance` | `component` (id) or `componentKey` (library), `parent?`, `index?`, `props?`, `as?` | Place a component instance |
-| `duplicate` | `node`, `parent?`, `index?`, `props?`, `as?` | Copy a layer |
-| `move` | `node`, `parent`, `index?` | Move into another frame/group |
+| `duplicate` | `node`, `child?`, `parent?`, `index?`, `props?`, `as?` | Copy a layer |
+| `move` | `node`, `child?`, `parent`, `index?` | Move into another frame/group |
 | `group` | `nodes`, `name?`, `as?` | Group layers |
 | `delete` | `node` | Remove a layer |
 | `select` | `nodes` | Select and zoom to layers in Figma |
@@ -163,6 +182,9 @@ Write them with `edit` (preview unless `--apply`, one undo step like every other
   `EASE_OUT_BACK`, or `[x1, y1, x2, y2]` for a custom cubic bezier.
 - `base` is the value outside the keyed range; it defaults to the existing track's, or 1 for opacity/scale, else 0.
 - Components inside one component set share one timeline. Duplicating a layer copies its keyframes.
+- Figma cannot animate layers inside an instance (ids like `I12:3;45:6`); the preview rejects them.
+  Animate the instance itself, or hide that layer and animate a copy placed over it.
+- `child` is only accepted by ops that use it; elsewhere it is an error rather than silently ignored.
 
 ```json
 [

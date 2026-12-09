@@ -40,7 +40,7 @@ const USAGE = `Usage:
   bun bridge/cli.ts dump   --node <id> [--out <label>] [--depth <n>]
   bun bridge/cli.ts find   --name <s> [--type <T>] [--text <s>] [--all-pages] [--limit <n>]
   bun bridge/cli.ts sel    [--depth <n>]
-  bun bridge/cli.ts export --node <id> --out <file.png> [--scale <n>] [--format PNG|JPG|SVG]
+  bun bridge/cli.ts export --node <id> --out <file.png> [--scale <n>] [--format PNG|JPG|SVG] [--time <s>[,<s>...]]
   bun bridge/cli.ts batch  --manifest <file.json>
   bun bridge/cli.ts tracks --node <id> [--shallow] [--out <label>]   keyframe tracks (motion)
 
@@ -141,9 +141,11 @@ async function runEdit(ops: any) {
       console.log(`       ${c.prop}: ${from}${redact(c.to)}`);
     }
   }
-  console.log(r.applied
-    ? `\nApplied ${r.results.length} operation(s) as one undo step (Cmd+Z in Figma reverts it).`
-    : `\nPreview only: nothing changed. Run again with --apply to make these changes.`);
+  console.log(!r.applied
+    ? `\nPreview only: nothing changed. Run again with --apply to make these changes.`
+    : r.undoable === false
+      ? `\nApplied ${r.results.length} operation(s). Keyframe changes are not in Figma's undo history: Cmd+Z does not revert them.`
+      : `\nApplied ${r.results.length} operation(s) as one undo step (Cmd+Z in Figma reverts it).`);
 }
 
 // ---------- Commands ----------
@@ -223,9 +225,16 @@ async function main() {
       const node = S('node');
       const out = S('out');
       if (!node || !out) { console.error('export requires --node <id> --out <file>'); process.exit(1); }
-      const r = await call('export_node', { nodeId: node, scale: N('scale') ?? 1, format: S('format') });
-      const p = writeOut(out, Buffer.from(r.base64, 'base64'));
-      console.log(`Wrote: ${p}  (${r.format} @${r.scale}x, design size ${r.designW}x${r.designH}${r.forcedVisible ? ', temporarily unhidden' : ''})`);
+      // --time 1.5 renders that moment of the animation; --time 0,1,2.5 writes one file per time (name_t1.5.png)
+      const times = S('time') != null ? String(S('time')).split(',').map((x) => Number(x.trim())) : [undefined];
+      if (times.some((t) => t !== undefined && !(t >= 0))) { console.error('--time needs seconds >= 0, e.g. --time 1.5 or --time 0,1,2'); process.exit(1); }
+      for (const t of times) {
+        const r = await call('export_node', { nodeId: node, scale: N('scale') ?? 1, format: S('format'), time: t });
+        const file = times.length > 1 ? out.replace(/(\.[a-z]+)?$/i, (ext) => `_t${t}${ext || ''}`) : out;
+        const p = writeOut(file, Buffer.from(r.base64, 'base64'));
+        const at = t !== undefined ? `, at ${t}s: ${r.animated} animated layer(s)${r.skipped ? ', not baked: ' + r.skipped.join(' ') : ''}` : '';
+        console.log(`Wrote: ${p}  (${r.format} @${r.scale}x, design size ${r.designW}x${r.designH}${r.forcedVisible ? ', temporarily unhidden' : ''}${at})`);
+      }
       break;
     }
 
@@ -233,7 +242,7 @@ async function main() {
       const mf = S('manifest');
       if (!mf) { console.error('batch requires --manifest <file.json>'); process.exit(1); }
       const items = JSON.parse(readFileSync(resolve(ROOT, mf), 'utf8'));
-      const r = await call('export_nodes', { nodes: items, scale: N('scale') ?? 1, format: S('format') });
+      const r = await call('export_nodes', { nodes: items, scale: N('scale') ?? 1, format: S('format'), time: N('time') });
       let ok = 0;
       for (const it of r.results) {
         if (it.error) { console.error(`  Failed ${it.nodeId}: ${it.error}`); continue; }

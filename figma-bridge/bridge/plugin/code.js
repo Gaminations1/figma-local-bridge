@@ -283,7 +283,11 @@ async function exportOne(nodeId, opts) {
     }
   }
   try {
-    const bytes = await node.exportAsync(settings);
+    let bytes, timeNote;
+    if (opts.time != null) {
+      const r = await exportAtTime(node, Number(opts.time), settings);
+      bytes = r.bytes; timeNote = r;
+    } else bytes = await node.exportAsync(settings);
     const box = ('absoluteBoundingBox' in node && node.absoluteBoundingBox) || null;
     return {
       nodeId: nodeId,
@@ -294,6 +298,9 @@ async function exportOne(nodeId, opts) {
       designW: box ? r2(box.width) : undefined,
       designH: box ? r2(box.height) : undefined,
       forcedVisible: toggled.length > 0,
+      time: timeNote ? timeNote.time : undefined,
+      animated: timeNote ? timeNote.animated : undefined,
+      skipped: timeNote && timeNote.skipped.length ? timeNote.skipped : undefined,
       base64: figma.base64Encode(bytes),
     };
   } finally {
@@ -302,6 +309,116 @@ async function exportOne(nodeId, opts) {
       if (v) t.n.setBoundVariable('visible', v); else t.n.visible = false;
     }
   }
+}
+
+// ---------- Export at a point on the timeline ----------
+// Figma's export renders the static design, not a moment of the animation, and the plugin API has no
+// playhead. So: clone the node, bake each animated layer's value at time t into the clone's static
+// properties, export the clone, delete it. Clone + delete share one undo step (net: no change).
+// Scale and rotation are applied around each layer's centre. Rotation keys are read as clockwise-positive.
+
+function cubicBezierY(x1, y1, x2, y2, x) {
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+  const bx = (t) => 3 * x1 * t * (1 - t) * (1 - t) + 3 * x2 * t * t * (1 - t) + t * t * t;
+  const by = (t) => 3 * y1 * t * (1 - t) * (1 - t) + 3 * y2 * t * t * (1 - t) + t * t * t;
+  let lo = 0, hi = 1, t = x;
+  for (let k = 0; k < 40; k++) { t = (lo + hi) / 2; if (bx(t) < x) lo = t; else hi = t; }
+  return by(t);
+}
+
+function easeOf(e) {
+  if (!e) return EASINGS.LINEAR;
+  const f = e.easingFunctionCubicBezier;
+  if (f) return [f.x1, f.y1, f.x2, f.y2];
+  return EASINGS[e.type] || EASINGS.LINEAR;
+}
+
+function trackValueAt(track, t) {
+  const ks = (track.keyframes || []).slice().sort((a, b) => a.timelinePosition - b.timelinePosition);
+  const val = (k) => k.value && k.value.value;
+  if (!ks.length) return track.baseValue && track.baseValue.value;
+  if (t <= ks[0].timelinePosition) return val(ks[0]);
+  const last = ks[ks.length - 1];
+  if (t >= last.timelinePosition) return val(last);
+  let i = 0;
+  while (i < ks.length - 2 && ks[i + 1].timelinePosition <= t) i++;
+  const a = ks[i], b = ks[i + 1];
+  const span = b.timelinePosition - a.timelinePosition;
+  const pr = span > 0 ? (t - a.timelinePosition) / span : 1;
+  const e = easeOf(a.easing); // easing runs from a key to the next
+  const w = cubicBezierY(e[0], e[1], e[2], e[3], pr);
+  const va = val(a), vb = val(b);
+  if (typeof va === 'number') return va + (vb - va) * w;
+  return { x: va.x + (vb.x - va.x) * w, y: va.y + (vb.y - va.y) * w };
+}
+
+function centreOf(n) {
+  const m = n.relativeTransform;
+  return { x: m[0][0] * n.width / 2 + m[0][1] * n.height / 2 + m[0][2], y: m[1][0] * n.width / 2 + m[1][1] * n.height / 2 + m[1][2] };
+}
+
+function placeCentre(n, c) {
+  const m = n.relativeTransform;
+  n.relativeTransform = [
+    [m[0][0], m[0][1], c.x - (m[0][0] * n.width / 2 + m[0][1] * n.height / 2)],
+    [m[1][0], m[1][1], c.y - (m[1][0] * n.width / 2 + m[1][1] * n.height / 2)],
+  ];
+}
+
+function bakeAt(orig, cl, t, out) {
+  const tracks = orig.manualKeyframeTracks || {};
+  const props = Object.keys(tracks);
+  if (props.length) {
+    out.animated++;
+    for (const pr of props) { try { cl.removeManualKeyframeTrack(trackField(pr)); } catch (e) { /* clone may not carry it */ } }
+    const v = {};
+    for (const pr of props) v[pr] = trackValueAt(tracks[pr], t);
+    let sx = 1, sy = 1;
+    if (v.SCALE_XY) { sx = v.SCALE_XY.x; sy = v.SCALE_XY.y; }
+    if (typeof v.SCALE_X === 'number') sx = v.SCALE_X;
+    if (typeof v.SCALE_Y === 'number') sy = v.SCALE_Y;
+    if (typeof v.OPACITY === 'number') cl.opacity = Math.max(0, Math.min(1, v.OPACITY));
+    if (Math.abs(sx) < 1e-3 || Math.abs(sy) < 1e-3) { cl.visible = false; return; }
+    if (Math.abs(sx - 1) > 1e-4 || Math.abs(sy - 1) > 1e-4) {
+      const c = centreOf(cl);
+      if (Math.abs(sx - sy) < 1e-3 && typeof cl.rescale === 'function') cl.rescale(sx);
+      else if (typeof cl.resize === 'function') cl.resize(Math.max(0.01, cl.width * sx), Math.max(0.01, cl.height * sy));
+      else if (typeof cl.rescale === 'function') cl.rescale(Math.sqrt(Math.abs(sx * sy)));
+      placeCentre(cl, c);
+    }
+    if (typeof v.ROTATION === 'number' && Math.abs(v.ROTATION) > 1e-4) {
+      const c = centreOf(cl);
+      cl.rotation = cl.rotation - v.ROTATION; // keys are clockwise-positive; the API's rotation is counter-clockwise
+      placeCentre(cl, c);
+    }
+    if (typeof v.TRANSLATION_X === 'number') cl.x += v.TRANSLATION_X;
+    if (typeof v.TRANSLATION_Y === 'number') cl.y += v.TRANSLATION_Y;
+    for (const pr of props) {
+      if (!/^(OPACITY|SCALE_XY|SCALE_X|SCALE_Y|ROTATION|TRANSLATION_X|TRANSLATION_Y)$/.test(pr) && out.skipped.indexOf(pr) < 0) out.skipped.push(pr);
+    }
+  }
+  if (orig.type === 'INSTANCE') return; // instance sublayers cannot carry keyframes
+  if ('children' in orig && 'children' in cl && orig.children.length === cl.children.length) {
+    for (let i = 0; i < orig.children.length; i++) bakeAt(orig.children[i], cl.children[i], t, out);
+  }
+}
+
+async function exportAtTime(node, t, settings) {
+  if (!(t >= 0)) throw new Error('time must be >= 0 seconds');
+  if (figma.editorType === 'dev') throw new Error('Dev Mode is read-only: export at a time needs a temporary copy. Use a file you can edit.');
+  if (typeof node.clone !== 'function') throw new Error(node.type + ' cannot be copied for a timed export');
+  if (typeof figma.commitUndo === 'function') figma.commitUndo();
+  const cl = node.clone();
+  const out = { time: t, animated: 0, skipped: [] };
+  try {
+    bakeAt(node, cl, t, out);
+    out.bytes = await cl.exportAsync(settings);
+  } finally {
+    cl.remove();
+    if (typeof figma.commitUndo === 'function') figma.commitUndo();
+  }
+  return out;
 }
 
 // ============================================================
@@ -587,6 +704,7 @@ async function applyProps(node, props, apply, ctx) {
     } else node[k] = v;
     ctx.mutated = true;
   }
+  for (const k of ['x', 'y']) if (k in conv && Math.abs(node[k] - conv[k]) > 0.01) node[k] = conv[k];
   return changes;
 }
 
@@ -659,6 +777,36 @@ const trackField = (prop) => ({ type: 'PROPERTY', name: prop });
 function checkMotion(node) {
   if (node.__dry) return;
   if (typeof node.applyManualKeyframeTrack !== 'function') throw new Error(node.type + ' "' + node.name + '" cannot hold keyframes');
+  // Figma refuses keyframes on layers inside an instance; catch it in the preview, not half-way through an apply
+  if (/^I.*;/.test(node.id)) throw new Error('"' + node.name + '" is inside an instance; Figma cannot animate instance sublayers. '
+    + 'Animate the instance itself, or hide this layer and animate a copy placed over it.');
+}
+
+// Keyframe changes are not recorded in Figma's undo history. Each motion change made during an apply is
+// journalled here so a failed request can put the previous tracks back itself, instead of calling
+// figma.triggerUndo(), which would undo the *previous* request when only motion had changed.
+function journalTrack(ctx, node, prop) {
+  if (!ctx.motion) return;
+  const t = node.manualKeyframeTracks && node.manualKeyframeTracks[prop];
+  ctx.motion.push({ node: node, prop: prop,
+    prev: t ? { baseValue: t.baseValue, keyframes: t.keyframes.map((f) => ({ timelinePosition: f.timelinePosition, value: f.value, easing: f.easing })) } : null });
+}
+
+function journalTimeline(ctx, node, tl) {
+  if (ctx.motion) ctx.motion.push({ node: node, timeline: tl.id, duration: tl.duration });
+}
+
+function restoreMotion(ctx) {
+  let failed = 0;
+  for (const j of (ctx.motion || []).slice().reverse()) {
+    try {
+      if (j.node.removed) continue;
+      if (j.timeline) { j.node.setTimelineDuration(j.timeline, j.duration); continue; }
+      if (j.prev) j.node.applyManualKeyframeTrack(trackField(j.prop), j.prev);
+      else if (j.node.manualKeyframeTracks && j.node.manualKeyframeTracks[j.prop]) j.node.removeManualKeyframeTrack(trackField(j.prop));
+    } catch (e) { failed++; }
+  }
+  return failed;
 }
 
 function tracksOf(node) {
@@ -710,7 +858,9 @@ async function runOps(ops, apply, ctx) {
     if (!n) throw new Error(what + ' not found: ' + ref);
     return n;
   };
+  let lastMade = null;
   const remember = (o, node) => {
+    lastMade = node;
     if (o.as == null) return;
     if (typeof o.as !== 'string' || !/^\w+$/.test(o.as)) throw new Error('"as" must be a simple name like "card"');
     if (refs[o.as]) throw new Error('"as" name used twice: ' + o.as);
@@ -721,6 +871,27 @@ async function runOps(ops, apply, ctx) {
   for (let i = 0; i < ops.length; i++) {
     const o = ops[i] || {};
     try {
+      if (o.child != null && CHILD_OPS.indexOf(o.op) < 0) {
+        throw new Error('"child" is not supported by ' + o.op + '; pass the layer id as node instead');
+      }
+      const guard = apply ? await snapshotGroups(o, resolve, descend) : null;
+      const before = results.length;
+      lastMade = null;
+      await runOne(o, i);
+      if (guard) {
+        let target = ['create', 'duplicate', 'instance'].indexOf(o.op) >= 0 ? lastMade : null;
+        if (!target && o.node != null && o.child == null && o.op === 'set') { try { target = await resolve(o.node, 'node'); } catch (e) { target = null; } }
+        const fixed = restoreGroups(guard, o, refs, target);
+        if (fixed && results.length > before) results[results.length - 1].note =
+          ((results[results.length - 1].note ? results[results.length - 1].note + '; ' : '') + 'kept ' + fixed + ' grouped layer(s) in place');
+      }
+    } catch (e) {
+      throw new Error('operation #' + (i + 1) + ' (' + o.op + '): ' + String((e && e.message) || e));
+    }
+  }
+  return results;
+
+  async function runOne(o, i) {
       switch (o.op) {
         case 'set': {
           // { op:'set', node, props, child? } -> child: descendant name or [name, ...] path (descend)
@@ -1098,7 +1269,8 @@ async function runOps(ops, apply, ctx) {
         }
 
         case 'duplicate': {
-          const src = await resolve(o.node, 'node');
+          let src = await resolve(o.node, 'node');
+          if (o.child != null && !src.__dry) src = descend(src, o.child);
           checkRemovable(src);
           const parent = o.parent != null ? await resolve(o.parent, 'parent') : null;
           if (parent) checkContainer(parent);
@@ -1118,7 +1290,8 @@ async function runOps(ops, apply, ctx) {
         }
 
         case 'move': {
-          const node = await resolve(o.node, 'node');
+          let node = await resolve(o.node, 'node');
+          if (o.child != null && !node.__dry) node = descend(node, o.child);
           checkRemovable(node);
           // { op:'move', node, parent, index?, parentChild? } -> parentChild: descendant of parent to move into (descend)
           let parent = await resolve(o.parent, 'parent');
@@ -1192,7 +1365,7 @@ async function runOps(ops, apply, ctx) {
           }).sort((a, b) => a.timelinePosition - b.timelinePosition);
           const existing = !node.__dry && node.manualKeyframeTracks && node.manualKeyframeTracks[prop];
           const base = o.base != null ? toMotionValue(o.base) : existing ? existing.baseValue : defaultBase(prop);
-          if (apply) { node.applyManualKeyframeTrack(trackField(prop), { baseValue: base, keyframes: keyframes }); ctx.mutated = true; }
+          if (apply) { journalTrack(ctx, node, prop); node.applyManualKeyframeTrack(trackField(prop), { baseValue: base, keyframes: keyframes }); ctx.motionMutated = true; }
           results.push(Object.assign({ i: i + 1, op: 'keyframes', changes: [{ prop: prop, to: keyframes.length + ' keys, ' + keyframes[0].timelinePosition + '-' + keyframes[keyframes.length - 1].timelinePosition + 's' }] }, describe(node)));
           break;
         }
@@ -1205,7 +1378,7 @@ async function runOps(ops, apply, ctx) {
           const have = node.__dry ? [] : Object.keys(node.manualKeyframeTracks || {});
           const props = o.property == null ? have : (Array.isArray(o.property) ? o.property : [o.property]).map((s) => String(s).toUpperCase());
           for (const pr of props) if (!node.__dry && have.indexOf(pr) < 0) throw new Error('untrack: "' + node.name + '" has no ' + pr + ' track');
-          if (apply) { for (const pr of props) node.removeManualKeyframeTrack(trackField(pr)); if (props.length) ctx.mutated = true; }
+          if (apply) { for (const pr of props) { journalTrack(ctx, node, pr); node.removeManualKeyframeTrack(trackField(pr)); } if (props.length) ctx.motionMutated = true; }
           results.push(Object.assign({ i: i + 1, op: 'untrack', changes: props.map((pr) => ({ prop: pr, to: 'removed' })) }, describe(node)));
           break;
         }
@@ -1226,7 +1399,7 @@ async function runOps(ops, apply, ctx) {
             if (!all[pr]) { if (!node.__dry) throw new Error('retime: "' + node.name + '" has no ' + pr + ' track'); continue; }
             const t = retimed(all[pr], by, scale, max);
             if (!t.keyframes.length) throw new Error('retime: every ' + pr + ' key would fall outside the timeline');
-            if (apply) { node.applyManualKeyframeTrack(trackField(pr), t); ctx.mutated = true; }
+            if (apply) { journalTrack(ctx, node, pr); node.applyManualKeyframeTrack(trackField(pr), t); ctx.motionMutated = true; }
             changes.push({ prop: pr, from: all[pr].keyframes.map((f) => f.timelinePosition).join(','), to: t.keyframes.map((f) => f.timelinePosition).join(',') });
           }
           results.push(Object.assign({ i: i + 1, op: 'retime', changes: changes }, describe(node)));
@@ -1241,7 +1414,7 @@ async function runOps(ops, apply, ctx) {
           if (!node.__dry && typeof node.setTimelineDuration !== 'function') throw new Error(node.type + ' has no timeline');
           const tl = node.__dry ? null : (node.timelines || [])[0];
           if (!node.__dry && !tl) throw new Error('timeline: "' + node.name + '" is not on a timeline');
-          if (apply) { node.setTimelineDuration(tl.id, d); ctx.mutated = true; }
+          if (apply) { journalTimeline(ctx, node, tl); node.setTimelineDuration(tl.id, d); ctx.motionMutated = true; }
           results.push(Object.assign({ i: i + 1, op: 'timeline', changes: [{ prop: 'duration', from: tl ? tl.duration : null, to: d }] }, describe(node)));
           break;
         }
@@ -1292,11 +1465,89 @@ async function runOps(ops, apply, ctx) {
         default:
           throw new Error('unknown op ' + JSON.stringify(o.op) + ' (use set, create, instance, duplicate, move, group, delete, select, recolor, component, variants, variables, bind, mode, prop, setprops)');
       }
-    } catch (e) {
-      throw new Error('operation #' + (i + 1) + ' (' + o.op + '): ' + String((e && e.message) || e));
-    }
   }
-  return results;
+}
+
+// Ops that understand { child } (a descendant name or path below node)
+const CHILD_OPS = ['set', 'duplicate', 'move', 'delete', 'keyframes', 'untrack', 'retime', 'retext', 'setin', 'rescale', 'children', 'prop', 'setprops', 'recolor'];
+
+// ---------- Group guard ----------
+// Figma groups can shift the other children of a group (and of enclosing groups) while an edit
+// changes the group's bounds, notably with animated layers inside. Before each applied op we record
+// the absolute position of every layer under the outermost group around the op's layers, and after
+// it we move back any layer the op did not mean to move.
+
+function outerGroup(node) {
+  let top = null, cur = node;
+  while (cur && cur.type !== 'PAGE' && cur.type !== 'DOCUMENT') {
+    if (cur.type === 'GROUP') top = cur;
+    cur = cur.parent;
+  }
+  return top;
+}
+
+async function snapshotGroups(o, resolve, descend) {
+  const targets = [];
+  const add = async (ref, child) => {
+    if (ref == null || ref === '') return;
+    try {
+      let n = await resolve(ref, 'node');
+      if (n && !n.__dry && child != null) n = descend(n, child);
+      if (n && !n.__dry) targets.push(n);
+    } catch (e) { /* the op itself reports bad references */ }
+  };
+  await add(o.node, o.child);
+  await add(o.parent);
+  if (Array.isArray(o.nodes)) for (const r of o.nodes) await add(r);
+  const groups = new Set();
+  for (const t of targets) {
+    const g = outerGroup(t.type === 'GROUP' ? t : t) || (t.parent && outerGroup(t.parent));
+    if (g) groups.add(g);
+  }
+  if (!groups.size) return null;
+  const snap = [];
+  for (const g of groups) {
+    const visit = (n) => {
+      if (!('children' in n)) return;
+      for (const c of n.children) {
+        if (n.type === 'GROUP' || c.type === 'GROUP') snap.push({ node: c, x: c.absoluteTransform[0][2], y: c.absoluteTransform[1][2] });
+        if (c.type === 'GROUP') visit(c);
+      }
+    };
+    visit(g);
+  }
+  return snap;
+}
+
+function restoreGroups(snap, o, refs, target) {
+  const meant = new Set();
+  const geo = o.props && ['x', 'y', 'width', 'height', 'rotation'].some((k) => k in o.props);
+  if (o.op === 'move' || ((o.op === 'set' || o.op === 'rescale') && geo)) {
+    // the moved layer itself may change; resolve by id (refs hold "$name" layers)
+    const id = typeof o.node === 'string' && o.node[0] === '$' ? refs[o.node.slice(1)] && refs[o.node.slice(1)].id : o.node;
+    if (id && o.child == null) meant.add(String(id));
+    else meant.add('*child*');
+  }
+  // x / y the op asked for: the group can shift the target too, after the op set it
+  const want = {};
+  if (target && !target.removed && o.props && (o.op === 'set' || o.op === 'create' || o.op === 'duplicate' || o.op === 'instance')) {
+    for (const k of ['x', 'y']) if (typeof o.props[k] === 'number') want[k] = o.props[k];
+  }
+  let fixed = 0;
+  for (let pass = 0; pass < 4; pass++) {
+    let moved = 0;
+    for (const k of Object.keys(want)) if (Math.abs(target[k] - want[k]) > 0.01) { target[k] = want[k]; moved++; }
+    for (const s of snap) {
+      const n = s.node;
+      if (n.removed || meant.has(n.id)) continue;
+      if (meant.has('*child*') && o.child != null) continue; // can't tell which descendant was meant; leave all
+      const dx = n.absoluteTransform[0][2] - s.x, dy = n.absoluteTransform[1][2] - s.y;
+      if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) { n.x -= dx; n.y -= dy; moved++; }
+    }
+    if (!moved) break;
+    fixed += moved;
+  }
+  return fixed;
 }
 
 // ============================================================
@@ -1455,6 +1706,7 @@ async function handle(cmd, p) {
             format: spec.format || p.format,
             scale: spec.scale || p.scale,
             forceVisible: spec.forceVisible !== undefined ? spec.forceVisible : p.forceVisible,
+            time: spec.time !== undefined ? spec.time : p.time,
           });
           r.out = spec.out;
           results.push(r);
@@ -1478,17 +1730,26 @@ async function handle(cmd, p) {
       const preview = await runOps(ops, false, { mutated: false });
       if (!p.apply) return { applied: false, results: preview };
 
-      const ctx = { mutated: false };
+      const ctx = { mutated: false, motionMutated: false, motion: [] };
       if (typeof figma.commitUndo === 'function') figma.commitUndo(); // checkpoint before our changes
       try {
         const results = await runOps(ops, true, ctx);
         if (typeof figma.commitUndo === 'function') figma.commitUndo(); // our changes = one undo step
-        return { applied: true, results: results };
+        // Keyframe edits are not in Figma's undo history: Cmd+Z does not revert them
+        return { applied: true, results: results, undoable: !ctx.motionMutated };
       } catch (e) {
-        let undone = false;
-        if (ctx.mutated && typeof figma.triggerUndo === 'function') { figma.triggerUndo(); undone = true; }
-        throw new Error(String((e && e.message) || e)
-          + (undone ? ' (the partial changes were undone)' : ctx.mutated ? ' (some changes may have been applied; check the file)' : ''));
+        const notes = [];
+        if (ctx.motionMutated) {
+          const failed = restoreMotion(ctx);
+          notes.push(failed ? failed + ' keyframe change(s) could not be restored; check the file' : 'keyframe changes restored');
+        }
+        // Only undo when this request changed the document itself. With nothing of ours on the undo
+        // stack, triggerUndo() would revert the previous request instead.
+        if (ctx.mutated) {
+          if (typeof figma.triggerUndo === 'function') { figma.triggerUndo(); notes.push('the partial changes were undone'); }
+          else notes.push('some changes may have been applied; check the file');
+        }
+        throw new Error(String((e && e.message) || e) + (notes.length ? ' (' + notes.join('; ') + ')' : ''));
       }
     }
 
