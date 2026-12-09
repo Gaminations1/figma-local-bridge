@@ -1185,6 +1185,52 @@ async function handle(cmd, p) {
       return { action: p.action };
     }
 
+    /** Read-only: reports any animation / motion / keyframe / transition properties under a node. */
+    case 'motion_probe': {
+      await loadAllPages();
+      const root = await getNode(p.nodeId);
+      if (!root) throw new Error('node not found: ' + p.nodeId);
+      const re = /anim|motion|keyframe|timeline|transition|reaction/i;
+      const keysOf = (n) => {
+        const ks = new Set();
+        let o = n;
+        while (o && o !== Object.prototype) {
+          for (const k of Object.getOwnPropertyNames(o)) if (re.test(k)) ks.add(k);
+          o = Object.getPrototypeOf(o);
+        }
+        return Array.from(ks);
+      };
+      const safe = (v, d) => {
+        if (v === figma.mixed) return '(mixed)';
+        if (typeof v === 'function') return '(fn)';
+        if (v == null || typeof v !== 'object') return v;
+        if (d > 8) return '(deep)';
+        if (Array.isArray(v)) return v.map((x) => safe(x, d + 1));
+        const o = {};
+        for (const k of Object.keys(v)) o[k] = safe(v[k], d + 1);
+        return o;
+      };
+      const out = [];
+      const visit = (n, depth) => {
+        const rec = { id: n.id, name: n.name, type: n.type, depth: depth };
+        let any = false;
+        for (const k of keysOf(n)) {
+          try {
+            const v = n[k];
+            if (typeof v === 'function') { if (depth === 0) rec[k] = '(fn)'; continue; }
+            const sv = safe(v, 0);
+            if (sv == null || (Array.isArray(sv) && !sv.length)) continue;
+            rec[k] = sv;
+            any = true;
+          } catch (e) { rec[k] = '(error: ' + ((e && e.message) || e) + ')'; }
+        }
+        if (any || depth === 0) out.push(rec);
+        if ('children' in n) for (const c of n.children) visit(c, depth + 1);
+      };
+      visit(root, 0);
+      return { nodes: out };
+    }
+
     case 'selection':
       return figma.currentPage.selection.map((n) =>
         walk(n, null, 0, p.depth == null ? 2 : p.depth, []));

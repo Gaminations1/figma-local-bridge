@@ -165,6 +165,16 @@ async function main() {
       break;
     }
 
+    case 'motion': {
+      const node = S('node');
+      if (!node) throw new Error('motion needs --node <id>');
+      const r = await call('motion_probe', { nodeId: node });
+      const out = `out/figma/motion_${(S('out') || node).replace(/[^\w-]/g, '_')}.json`;
+      await Bun.write(out, JSON.stringify(r, null, 2));
+      console.log(`${r.nodes.length} nodes with motion-like properties  ->  ${out}`);
+      break;
+    }
+
     case 'find': {
       const r = await call('find_nodes', {
         name: S('name'), type: S('type'), text: S('text'),
