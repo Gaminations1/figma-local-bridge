@@ -1510,8 +1510,10 @@ async function snapshotGroups(o, resolve, descend) {
     const visit = (n) => {
       if (!('children' in n)) return;
       for (const c of n.children) {
-        if (n.type === 'GROUP' || c.type === 'GROUP') snap.push({ node: c, x: c.absoluteTransform[0][2], y: c.absoluteTransform[1][2] });
+        // A group's position is derived from its children, so it legitimately moves when they do:
+        // record only real layers and look inside nested groups.
         if (c.type === 'GROUP') visit(c);
+        else snap.push({ node: c, x: c.absoluteTransform[0][2], y: c.absoluteTransform[1][2] });
       }
     };
     visit(g);
