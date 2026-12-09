@@ -139,6 +139,42 @@ Example `ops.json`:
 ]
 ```
 
+### Motion (keyframe animation)
+
+Read the tracks of a frame and everything animated inside it:
+
+```bash
+bun bridge/cli.ts tracks --node 7088:22788            # prints t=value per key, per property
+bun bridge/cli.ts tracks --node 7088:22653 --shallow  # just that layer
+```
+
+Write them with `edit` (preview unless `--apply`, one undo step like every other edit):
+
+| op | Fields | Does |
+|---|---|---|
+| `keyframes` | `node`, `child?`, `property`, `keys: [{ t, v, ease? }]`, `base?` | Replace one property's track |
+| `untrack` | `node`, `child?`, `property?` (name or list; none = all) | Remove tracks |
+| `retime` | `node`, `child?`, `by?` (s), `scale?`, `property?`, `max?` | Shift / stretch existing keys; keys past the timeline end are dropped |
+| `timeline` | `node`, `duration` (s) | Set the length of the node's timeline (frame, or the component set for components) |
+
+- `property`: `OPACITY`, `SCALE_XY`, `ROTATION`, `TRANSLATION_X`, `TRANSLATION_Y`, ... (as `tracks` lists them).
+- `t` is seconds on the timeline. `v` is a number, or `{ "x": 1, "y": 1 }` for `*_XY` properties.
+- `ease` is the curve from this key to the next: `LINEAR` (default), `EASE_IN`, `EASE_OUT`, `EASE_IN_AND_OUT`,
+  `EASE_OUT_BACK`, or `[x1, y1, x2, y2]` for a custom cubic bezier.
+- `base` is the value outside the keyed range; it defaults to the existing track's, or 1 for opacity/scale, else 0.
+- Components inside one component set share one timeline. Duplicating a layer copies its keyframes.
+
+```json
+[
+  { "op": "keyframes", "node": "12:34", "property": "OPACITY",
+    "keys": [{ "t": 1.0, "v": 0, "ease": "EASE_OUT" }, { "t": 1.2, "v": 1 }] },
+  { "op": "keyframes", "node": "12:34", "property": "SCALE_XY",
+    "keys": [{ "t": 1.0, "v": { "x": 0.3, "y": 0.3 }, "ease": "EASE_OUT_BACK" }, { "t": 1.4, "v": { "x": 1, "y": 1 } }] },
+  { "op": "retime", "node": "12:35", "by": 1.3 },
+  { "op": "timeline", "node": "12:30", "duration": 6 }
+]
+```
+
 ### Properties (`props`)
 
 - **Basics:** `name`, `x`, `y`, `width`, `height`, `visible`, `locked`, `opacity`, `rotation`, `blendMode`, `clipsContent`

@@ -616,6 +616,71 @@ function checkRemovable(node) {
 
 const describe = (n) => ({ id: n.__dry ? '(new)' : n.id, name: n.name, type: n.type });
 
+// ---------- Motion (keyframe animation) ----------
+// Figma keeps per-node keyframe tracks keyed by property name (OPACITY, SCALE_XY, ROTATION, TRANSLATION_X, ...).
+// Times are seconds on the owning timeline (the top frame, or the component set for components).
+
+const EASINGS = {
+  LINEAR: [0, 0, 1, 1],
+  EASE_IN: [0.42, 0, 1, 1],
+  EASE_OUT: [0, 0, 0.58, 1],
+  EASE_IN_AND_OUT: [0.42, 0, 0.58, 1],
+  EASE_OUT_BACK: [0.45, 1.45, 0.8, 1],
+};
+
+function toEasing(e) {
+  if (e == null) return { type: 'LINEAR', easingFunctionCubicBezier: { x1: 0, y1: 0, x2: 1, y2: 1 } };
+  if (Array.isArray(e)) {
+    if (e.length !== 4 || e.some((v) => typeof v !== 'number')) throw new Error('easing [x1, y1, x2, y2] needs 4 numbers');
+    return { type: 'CUSTOM_CUBIC_BEZIER', easingFunctionCubicBezier: { x1: e[0], y1: e[1], x2: e[2], y2: e[3] } };
+  }
+  if (typeof e === 'object' && e.type) return e; // already Figma-shaped (e.g. copied from a read)
+  const name = String(e).toUpperCase().replace(/[\s-]/g, '_');
+  const b = EASINGS[name];
+  if (!b) throw new Error('unknown easing "' + e + '" (use ' + Object.keys(EASINGS).join(', ') + ' or [x1, y1, x2, y2])');
+  return { type: name, easingFunctionCubicBezier: { x1: b[0], y1: b[1], x2: b[2], y2: b[3] } };
+}
+
+function toMotionValue(v) {
+  if (v && typeof v === 'object' && v.type && 'value' in v) return v; // already Figma-shaped
+  if (typeof v === 'number') return { type: 'FLOAT', value: v };
+  if (v && typeof v === 'object' && typeof v.x === 'number' && typeof v.y === 'number') return { type: 'VECTOR', value: { x: v.x, y: v.y } };
+  throw new Error('keyframe value must be a number or {x, y}');
+}
+
+function defaultBase(prop) {
+  if (prop === 'OPACITY') return { type: 'FLOAT', value: 1 };
+  if (/^SCALE/.test(prop)) return /_XY$/.test(prop) ? { type: 'VECTOR', value: { x: 1, y: 1 } } : { type: 'FLOAT', value: 1 };
+  return { type: 'FLOAT', value: 0 };
+}
+
+const trackField = (prop) => ({ type: 'PROPERTY', name: prop });
+
+function checkMotion(node) {
+  if (node.__dry) return;
+  if (typeof node.applyManualKeyframeTrack !== 'function') throw new Error(node.type + ' "' + node.name + '" cannot hold keyframes');
+}
+
+function tracksOf(node) {
+  const t = node.manualKeyframeTracks || {};
+  const out = {};
+  for (const k of Object.keys(t)) {
+    out[k] = {
+      base: t[k].baseValue && t[k].baseValue.value,
+      keys: t[k].keyframes.map((f) => ({ t: f.timelinePosition, v: f.value && f.value.value, ease: f.easing && f.easing.type })),
+    };
+  }
+  return out;
+}
+
+/** Same keyframes, moved by `by` seconds and/or stretched by `scale`; keys outside [0, maxTime] are dropped. */
+function retimed(track, by, scale, maxTime) {
+  const keys = track.keyframes
+    .map((f) => ({ easing: f.easing, value: f.value, timelinePosition: Math.round((f.timelinePosition * scale + by) * 1000) / 1000 }))
+    .filter((f) => f.timelinePosition >= 0 && (maxTime == null || f.timelinePosition <= maxTime));
+  return { baseValue: track.baseValue, keyframes: keys };
+}
+
 async function runOps(ops, apply, ctx) {
   if (figma.editorType === 'dev') throw new Error('Dev Mode is read-only. Open the file in Design mode to edit.');
   const refs = {};
@@ -1111,6 +1176,76 @@ async function runOps(ops, apply, ctx) {
           break;
         }
 
+        case 'keyframes': {
+          // { op:'keyframes', node, child?, property:'OPACITY', keys:[{ t:1.2, v:0, ease?:'EASE_OUT' }], base? }
+          // Replaces that property's whole track. v: number, or {x, y} for *_XY properties.
+          // ease (applies from this key to the next): LINEAR, EASE_IN, EASE_OUT, EASE_IN_AND_OUT, EASE_OUT_BACK, or [x1,y1,x2,y2].
+          let node = await resolve(o.node, 'node');
+          if (o.child != null && !node.__dry) node = descend(node, o.child);
+          checkMotion(node);
+          const prop = String(o.property || '').toUpperCase();
+          if (!prop) throw new Error('keyframes: property is required (e.g. OPACITY, SCALE_XY, ROTATION, TRANSLATION_X)');
+          if (!Array.isArray(o.keys) || !o.keys.length) throw new Error('keyframes: keys must be a non-empty list');
+          const keyframes = o.keys.map((k, j) => {
+            if (typeof k.t !== 'number' || k.t < 0) throw new Error('keyframes: key ' + (j + 1) + ' needs t >= 0 (seconds)');
+            return { timelinePosition: k.t, value: toMotionValue(k.v), easing: toEasing(k.ease) };
+          }).sort((a, b) => a.timelinePosition - b.timelinePosition);
+          const existing = !node.__dry && node.manualKeyframeTracks && node.manualKeyframeTracks[prop];
+          const base = o.base != null ? toMotionValue(o.base) : existing ? existing.baseValue : defaultBase(prop);
+          if (apply) { node.applyManualKeyframeTrack(trackField(prop), { baseValue: base, keyframes: keyframes }); ctx.mutated = true; }
+          results.push(Object.assign({ i: i + 1, op: 'keyframes', changes: [{ prop: prop, to: keyframes.length + ' keys, ' + keyframes[0].timelinePosition + '-' + keyframes[keyframes.length - 1].timelinePosition + 's' }] }, describe(node)));
+          break;
+        }
+
+        case 'untrack': {
+          // { op:'untrack', node, child?, property?: 'OPACITY' | ['OPACITY', ...] } -> no property = remove every track
+          let node = await resolve(o.node, 'node');
+          if (o.child != null && !node.__dry) node = descend(node, o.child);
+          checkMotion(node);
+          const have = node.__dry ? [] : Object.keys(node.manualKeyframeTracks || {});
+          const props = o.property == null ? have : (Array.isArray(o.property) ? o.property : [o.property]).map((s) => String(s).toUpperCase());
+          for (const pr of props) if (!node.__dry && have.indexOf(pr) < 0) throw new Error('untrack: "' + node.name + '" has no ' + pr + ' track');
+          if (apply) { for (const pr of props) node.removeManualKeyframeTrack(trackField(pr)); if (props.length) ctx.mutated = true; }
+          results.push(Object.assign({ i: i + 1, op: 'untrack', changes: props.map((pr) => ({ prop: pr, to: 'removed' })) }, describe(node)));
+          break;
+        }
+
+        case 'retime': {
+          // { op:'retime', node, child?, by?: seconds, scale?: factor, property?: name | [names], max?: seconds }
+          // Shifts (and/or stretches) existing keys; keys pushed past `max` (default: the timeline duration) are dropped.
+          let node = await resolve(o.node, 'node');
+          if (o.child != null && !node.__dry) node = descend(node, o.child);
+          checkMotion(node);
+          const by = o.by == null ? 0 : Number(o.by), scale = o.scale == null ? 1 : Number(o.scale);
+          if (!isFinite(by) || !(scale > 0)) throw new Error('retime: by must be a number and scale > 0');
+          const all = node.__dry ? {} : node.manualKeyframeTracks || {};
+          const props = o.property == null ? Object.keys(all) : (Array.isArray(o.property) ? o.property : [o.property]).map((s) => String(s).toUpperCase());
+          const max = o.max != null ? Number(o.max) : (!node.__dry && node.timelines && node.timelines[0] ? node.timelines[0].duration : null);
+          const changes = [];
+          for (const pr of props) {
+            if (!all[pr]) { if (!node.__dry) throw new Error('retime: "' + node.name + '" has no ' + pr + ' track'); continue; }
+            const t = retimed(all[pr], by, scale, max);
+            if (!t.keyframes.length) throw new Error('retime: every ' + pr + ' key would fall outside the timeline');
+            if (apply) { node.applyManualKeyframeTrack(trackField(pr), t); ctx.mutated = true; }
+            changes.push({ prop: pr, from: all[pr].keyframes.map((f) => f.timelinePosition).join(','), to: t.keyframes.map((f) => f.timelinePosition).join(',') });
+          }
+          results.push(Object.assign({ i: i + 1, op: 'retime', changes: changes }, describe(node)));
+          break;
+        }
+
+        case 'timeline': {
+          // { op:'timeline', node, duration } -> length (seconds) of the node's own timeline (frame or component set)
+          const node = await resolve(o.node, 'node');
+          const d = Number(o.duration);
+          if (!(d > 0)) throw new Error('timeline: duration must be > 0 seconds');
+          if (!node.__dry && typeof node.setTimelineDuration !== 'function') throw new Error(node.type + ' has no timeline');
+          const tl = node.__dry ? null : (node.timelines || [])[0];
+          if (!node.__dry && !tl) throw new Error('timeline: "' + node.name + '" is not on a timeline');
+          if (apply) { node.setTimelineDuration(tl.id, d); ctx.mutated = true; }
+          results.push(Object.assign({ i: i + 1, op: 'timeline', changes: [{ prop: 'duration', from: tl ? tl.duration : null, to: d }] }, describe(node)));
+          break;
+        }
+
         case 'group': {
           if (!Array.isArray(o.nodes) || !o.nodes.length) throw new Error('nodes must be a non-empty list');
           const nodes = [];
@@ -1242,6 +1377,21 @@ async function handle(cmd, p) {
       };
       visit(root, 0);
       return { nodes: out };
+    }
+
+    /** Read-only: compact keyframe tracks (t / v / ease per key) of a node and its animated descendants. */
+    case 'tracks': {
+      await loadAllPages();
+      const root = await getNode(p.nodeId);
+      if (!root) throw new Error('node not found: ' + p.nodeId);
+      const out = [];
+      const visit = (n) => {
+        const t = typeof n.applyManualKeyframeTrack === 'function' ? tracksOf(n) : {};
+        if (Object.keys(t).length) out.push({ id: n.id, name: n.name, type: n.type, tracks: t });
+        if (p.deep !== false && 'children' in n) for (const c of n.children) visit(c);
+      };
+      visit(root);
+      return { rootId: root.id, rootName: root.name, timelines: root.timelines || [], count: out.length, nodes: out };
     }
 
     case 'selection':

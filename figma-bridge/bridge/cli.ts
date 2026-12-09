@@ -42,6 +42,7 @@ const USAGE = `Usage:
   bun bridge/cli.ts sel    [--depth <n>]
   bun bridge/cli.ts export --node <id> --out <file.png> [--scale <n>] [--format PNG|JPG|SVG]
   bun bridge/cli.ts batch  --manifest <file.json>
+  bun bridge/cli.ts tracks --node <id> [--shallow] [--out <label>]   keyframe tracks (motion)
 
 Plugin panel (the bridge keeps working while hidden):
   bun bridge/cli.ts panel  hide | show | stop
@@ -51,6 +52,9 @@ Editing (preview only unless --apply):
   bun bridge/cli.ts set    --node <id> --props '{"opacity":0.5}' [--apply]
   bun bridge/cli.ts text   --node <id> --text "New text"          [--apply]
   bun bridge/cli.ts delete --node <id>                            [--apply]
+
+Motion ops (in edit): keyframes {node, property, keys:[{t, v, ease}]} | untrack {node, property?}
+  | retime {node, by?, scale?, property?, max?} | timeline {node, duration}
 
 Images: in fills/strokes use {"type":"IMAGE","file":"<path.png>","scaleMode":"FIT|FILL|TILE"}.`;
 
@@ -172,6 +176,23 @@ async function main() {
       const out = `out/figma/motion_${(S('out') || node).replace(/[^\w-]/g, '_')}.json`;
       await Bun.write(out, JSON.stringify(r, null, 2));
       console.log(`${r.nodes.length} nodes with motion-like properties  ->  ${out}`);
+      break;
+    }
+
+    case 'tracks': {
+      const node = S('node');
+      if (!node) throw new Error('tracks needs --node <id>');
+      const r = await call('tracks', { nodeId: node, deep: !flags.shallow });
+      const tl = (r.timelines || []).map((t: any) => `${t.id} ${t.duration}s`).join(', ') || 'none';
+      console.log(`${r.rootName}  —  timeline: ${tl}  —  ${r.count} animated node(s)`);
+      for (const n of r.nodes) {
+        console.log(`  ${n.id}  ${n.type}  "${n.name}"`);
+        for (const [prop, t] of Object.entries<any>(n.tracks)) {
+          const keys = t.keys.map((k: any) => `${k.t}s=${typeof k.v === 'object' ? JSON.stringify(k.v) : k.v}`).join('  ');
+          console.log(`      ${prop.padEnd(14)} ${keys}`);
+        }
+      }
+      if (S('out')) console.log('Wrote: ' + writeOut(join('out', 'figma', S('out') + '.json'), JSON.stringify(r, null, 2)));
       break;
     }
 
