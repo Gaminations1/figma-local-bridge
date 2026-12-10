@@ -73,7 +73,7 @@ Developed and tested on macOS.
 2. Clone the repository and start the relay. Leave it running:
 
    ```bash
-   git clone <this repository>
+   git clone https://github.com/Gaminations1/figma-local-bridge.git
    cd figma-local-bridge/figma-bridge
    bun run bridge/server.ts
    ```
