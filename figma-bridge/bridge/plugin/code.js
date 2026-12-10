@@ -252,11 +252,36 @@ function hiddenChain(node) {
   return chain;
 }
 
+/** The node and every ancestor whose opacity is below 1 (opacity 0 anywhere up the chain exports blank). */
+function translucentChain(node) {
+  const chain = [];
+  let cur = node;
+  while (cur && cur.type !== 'PAGE' && cur.type !== 'DOCUMENT') {
+    if ('opacity' in cur && typeof cur.opacity === 'number' && cur.opacity < 1) chain.push(cur);
+    cur = cur.parent;
+  }
+  return chain;
+}
+
+function pageOf(node) {
+  let cur = node;
+  while (cur && cur.type !== 'PAGE') cur = cur.parent;
+  return cur || figma.currentPage;
+}
+
 /**
  * If a node (or any ancestor) is hidden, exportAsync renders a blank 1x1 image.
  * So: make the whole hidden ancestor chain visible -> export -> hide it again.
  * Dev Mode is read-only and cannot change visibility, so there we raise an error asking for
  * a file with edit access instead of returning a blank image.
+ *
+ * opts.opaque: the node and its ancestors are exported at full opacity (motion layers often rest at
+ *   opacity 0, which exports blank). Opacities are restored afterwards, variable bindings included.
+ * opts.unclipped: a copy of the node is moved to the page at the same absolute transform and exported
+ *   there, so no ancestor frame's "clip content" crops it. The copy is deleted (one undo step).
+ * opts.base: a copy with every keyframe track removed is exported, so each layer renders its own design
+ *   values. A plain export applies each track's resting value instead (a scale track that ends at 1.5
+ *   exports the layer 1.5x too big). Cannot be combined with opts.time.
  */
 async function exportOne(nodeId, opts) {
   const node = await getNode(nodeId);
@@ -268,7 +293,25 @@ async function exportOne(nodeId, opts) {
     ? { format: 'SVG' }
     : { format: format, constraint: { type: 'SCALE', value: opts.scale || 1 } };
 
+  const opaque = !!opts.opaque;
+  const unclipped = !!opts.unclipped;
+  const base = !!opts.base;
+  if (base && opts.time != null) throw new Error('base and time cannot be combined: base removes the animation, time renders one moment of it');
+  if (base && figma.editorType === 'dev') throw new Error('Dev Mode is read-only: a base export needs a temporary copy. Use a file you can edit.');
+  if ((opaque || unclipped) && figma.editorType === 'dev') {
+    throw new Error('Dev Mode is read-only: ' + (unclipped ? 'an unclipped export needs a temporary copy' : 'cannot change opacity')
+      + '. Use a file you can edit.');
+  }
+
   const toggled = [];
+  const dimmed = [];
+  if (opaque) {
+    for (const n of translucentChain(node)) {
+      const bv = n.boundVariables && n.boundVariables.opacity;
+      dimmed.push({ n: n, opacity: n.opacity, varId: bv ? bv.id : null });
+      n.opacity = 1;
+    }
+  }
   if (opts.forceVisible !== false) {
     const hidden = hiddenChain(node);
     if (hidden.length && figma.editorType === 'dev') {
@@ -283,10 +326,12 @@ async function exportOne(nodeId, opts) {
     }
   }
   try {
-    let bytes, timeNote;
-    if (opts.time != null) {
-      const r = await exportAtTime(node, Number(opts.time), settings);
-      bytes = r.bytes; timeNote = r;
+    let bytes, timeNote, baseNote;
+    if (opts.time != null || unclipped || base) {
+      const r = await exportCopy(node, opts.time != null ? Number(opts.time) : null, settings, { opaque: opaque, unclipped: unclipped, base: base });
+      if (base) baseNote = r.stripped;
+      bytes = r.bytes;
+      if (opts.time != null) timeNote = r;
     } else bytes = await node.exportAsync(settings);
     const box = ('absoluteBoundingBox' in node && node.absoluteBoundingBox) || null;
     return {
@@ -298,6 +343,10 @@ async function exportOne(nodeId, opts) {
       designW: box ? r2(box.width) : undefined,
       designH: box ? r2(box.height) : undefined,
       forcedVisible: toggled.length > 0,
+      forcedOpaque: dimmed.length > 0 || undefined,
+      unclipped: unclipped || undefined,
+      base: base || undefined,
+      stripped: baseNote,
       time: timeNote ? timeNote.time : undefined,
       animated: timeNote ? timeNote.animated : undefined,
       skipped: timeNote && timeNote.skipped.length ? timeNote.skipped : undefined,
@@ -308,7 +357,26 @@ async function exportOne(nodeId, opts) {
       const v = t.varId ? await figma.variables.getVariableByIdAsync(t.varId) : null;
       if (v) t.n.setBoundVariable('visible', v); else t.n.visible = false;
     }
+    for (const d of dimmed) {
+      const v = d.varId ? await figma.variables.getVariableByIdAsync(d.varId) : null;
+      if (v) d.n.setBoundVariable('opacity', v); else d.n.opacity = d.opacity;
+    }
   }
+}
+
+/** Removes every keyframe track from the copy (walking the original for the track list); returns how many layers had any. */
+function stripTracks(orig, cl) {
+  let n = 0;
+  const props = Object.keys(orig.manualKeyframeTracks || {});
+  if (props.length) {
+    n++;
+    for (const pr of props) { try { cl.removeManualKeyframeTrack(trackField(pr)); } catch (e) { /* clone may not carry it */ } }
+  }
+  if (orig.type === 'INSTANCE') return n; // instance sublayers cannot carry keyframes
+  if ('children' in orig && 'children' in cl && orig.children.length === cl.children.length) {
+    for (let i = 0; i < orig.children.length; i++) n += stripTracks(orig.children[i], cl.children[i]);
+  }
+  return n;
 }
 
 // ---------- Export at a point on the timeline ----------
@@ -404,15 +472,27 @@ function bakeAt(orig, cl, t, out) {
   }
 }
 
-async function exportAtTime(node, t, settings) {
-  if (!(t >= 0)) throw new Error('time must be >= 0 seconds');
-  if (figma.editorType === 'dev') throw new Error('Dev Mode is read-only: export at a time needs a temporary copy. Use a file you can edit.');
-  if (typeof node.clone !== 'function') throw new Error(node.type + ' cannot be copied for a timed export');
+/**
+ * Exports a temporary copy of the node: baked at time t (null = static design), optionally moved to
+ * the page so no ancestor clips it, optionally at full opacity. Copy and delete are one undo step.
+ */
+async function exportCopy(node, t, settings, o) {
+  if (t != null && !(t >= 0)) throw new Error('time must be >= 0 seconds');
+  if (figma.editorType === 'dev') throw new Error('Dev Mode is read-only: this export needs a temporary copy. Use a file you can edit.');
+  if (typeof node.clone !== 'function') throw new Error(node.type + ' cannot be copied for this export');
   if (typeof figma.commitUndo === 'function') figma.commitUndo();
   const cl = node.clone();
-  const out = { time: t, animated: 0, skipped: [] };
+  const out = { time: t != null ? t : undefined, animated: 0, skipped: [] };
   try {
-    bakeAt(node, cl, t, out);
+    if (t != null) bakeAt(node, cl, t, out);
+    if (o && o.base) out.stripped = stripTracks(node, cl);
+    if (o && o.unclipped) {
+      // Same place on the page, but outside every frame: absoluteTransform keeps position and rotation.
+      const abs = cl.absoluteTransform;
+      pageOf(node).appendChild(cl);
+      cl.relativeTransform = [[abs[0][0], abs[0][1], abs[0][2]], [abs[1][0], abs[1][1], abs[1][2]]];
+    }
+    if (o && o.opaque && 'opacity' in cl) cl.opacity = 1; // after baking: the track's own opacity is overridden too
     out.bytes = await cl.exportAsync(settings);
   } finally {
     cl.remove();
@@ -1709,6 +1789,9 @@ async function handle(cmd, p) {
             scale: spec.scale || p.scale,
             forceVisible: spec.forceVisible !== undefined ? spec.forceVisible : p.forceVisible,
             time: spec.time !== undefined ? spec.time : p.time,
+            opaque: spec.opaque !== undefined ? spec.opaque : p.opaque,
+            unclipped: spec.unclipped !== undefined ? spec.unclipped : p.unclipped,
+            base: spec.base !== undefined ? spec.base : p.base,
           });
           r.out = spec.out;
           results.push(r);

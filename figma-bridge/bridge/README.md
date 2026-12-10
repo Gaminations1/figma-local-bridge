@@ -31,6 +31,8 @@ limit is your machine.
 | Image export quota | 429, retry-after ≈ 4.5 days | Unlimited |
 | `absoluteRenderBounds` | Available, but exports are limited | Available and verifiable right away: exact text ink bounds |
 | Hidden nodes | Only a `hidden` flag; export gives a blank 1x1 | Temporarily made visible for export, then restored |
+| Opacity-0 / clipped layers | Blank, or cropped by the parent frame | `--opaque` and `--unclipped` render them whole |
+| Layers with keyframe tracks | Rendered at the tracks' resting values | `--base` renders the design values |
 | Hidden/visible naming | Easy to confuse (`visible` vs `hidden`) | Always serialised as `hidden`, same as REST |
 | Freshness | A dump is a snapshot and goes stale | Reads the current document every time |
 | Pointing at a layer | Not possible | `sel` reads whatever you selected in Figma |
@@ -68,6 +70,9 @@ bun bridge/cli.ts sel --depth 3                           # read the layer selec
 bun bridge/cli.ts export --node 104:5528 --out out/raw/card.png --scale 2
 bun bridge/cli.ts export --node 7088:34486 --out out/raw/anim.png --time 1.5      # one moment of the animation
 bun bridge/cli.ts export --node 7088:34486 --out out/raw/anim.png --time 0,2,4,6  # anim_t0.png, anim_t2.png, ...
+bun bridge/cli.ts export --node 7123:24152 --out out/raw/ring.png --opaque          # a layer resting at opacity 0
+bun bridge/cli.ts export --node 7123:24949 --out out/raw/purse.png --unclipped     # not cropped by the parent frame
+bun bridge/cli.ts export --node 7123:24948 --out out/raw/burst.png --base          # design size, ignoring keyframe tracks
 bun bridge/cli.ts batch --manifest out/raw/cards.json     # export many in one round trip
 ```
 
@@ -78,6 +83,24 @@ OPACITY / SCALE / ROTATION / TRANSLATION value at that time into the copy, expor
 each layer's centre, and only the exported node's own animated descendants are baked (not animations
 on its ancestors). Other animated properties are listed as "not baked".
 
+`--opaque` exports at full opacity. Motion layers often rest at opacity 0 (they only fade in on the
+timeline), and a layer under an opacity-0 parent exports as a blank 1x1 image. The node and every
+ancestor below full opacity are set to 1 for the export and restored right after (variable bindings
+included). With `--time`, the baked opacity is overridden too.
+
+`--unclipped` exports a copy of the node moved to the page at the same absolute position and
+rotation, so a parent frame's "clip content" no longer crops it (a layer hanging off the edge of its
+screen frame, say). The copy is deleted again; copy and delete are one undo step. It combines with
+`--time` and `--opaque`.
+
+`--base` exports a copy with every keyframe track removed, so each layer renders its own design
+values. A plain export applies each track's resting value: a layer whose scale track ends at 1.5
+exports 1.5x too big, and one whose opacity track rests at 0 exports blank. Tracks are removed from the
+node and its descendants (instance sublayers cannot carry tracks). It combines with `--opaque` and
+`--unclipped`, but not with `--time`. The copy is deleted again (one undo step).
+
+All three need a file you can edit (not Dev Mode).
+
 `dump` output has the same fields as a REST dump: `id/name/type/x/y/w/h/depth/font/fills/
 effects/layout/exportSettings/renderBounds`, in depth-first order.
 
@@ -86,9 +109,11 @@ effects/layout/exportSettings/renderBounds`, in depth-first order.
 ```json
 [
   { "nodeId": "104:5528", "out": "out/raw/cover-a.png", "scale": 2 },
-  { "nodeId": "104:5550", "out": "out/raw/cover-b.png", "scale": 2 }
+  { "nodeId": "104:5550", "out": "out/raw/cover-b.png", "scale": 2, "opaque": true, "unclipped": true }
 ]
 ```
+
+`opaque` / `unclipped` / `base` per item override the batch's `--opaque` / `--unclipped` / `--base` flags.
 
 ## Plugin panel
 

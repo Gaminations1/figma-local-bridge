@@ -34,6 +34,12 @@ for (let i = 1; i < argv.length; i++) {
 }
 const S = (k: string) => (typeof flags[k] === 'string' ? (flags[k] as string) : undefined);
 const N = (k: string) => (S(k) !== undefined ? Number(S(k)) : undefined);
+const B = (k: string) => (flags[k] === true || flags[k] === 'true' ? true : undefined);
+
+/** Export result notes: what the plugin changed temporarily to render the node. */
+const notes = (r: any) =>
+  (r.forcedVisible ? ', temporarily unhidden' : '') + (r.forcedOpaque ? ', at full opacity' : '') + (r.unclipped ? ', unclipped' : '')
+  + (r.base ? `, base (tracks removed from ${r.stripped ?? 0} layer(s))` : '');
 
 const USAGE = `Usage:
   bun bridge/cli.ts info
@@ -41,7 +47,11 @@ const USAGE = `Usage:
   bun bridge/cli.ts find   --name <s> [--type <T>] [--text <s>] [--all-pages] [--limit <n>]
   bun bridge/cli.ts sel    [--depth <n>]
   bun bridge/cli.ts export --node <id> --out <file.png> [--scale <n>] [--format PNG|JPG|SVG] [--time <s>[,<s>...]]
-  bun bridge/cli.ts batch  --manifest <file.json>
+                         [--opaque] [--unclipped] [--base]
+      --opaque     export at full opacity (layers resting at opacity 0, or under an opacity-0 parent)
+      --unclipped  export a copy outside every frame, so no ancestor's "clip content" crops it
+      --base       ignore keyframe tracks: layers render their own design values (not with --time)
+  bun bridge/cli.ts batch  --manifest <file.json> [--opaque] [--unclipped] [--base]   (per item: "opaque", "unclipped", "base")
   bun bridge/cli.ts tracks --node <id> [--shallow] [--out <label>]   keyframe tracks (motion)
 
 Plugin panel (the bridge keeps working while hidden):
@@ -228,12 +238,13 @@ async function main() {
       // --time 1.5 renders that moment of the animation; --time 0,1,2.5 writes one file per time (name_t1.5.png)
       const times = S('time') != null ? String(S('time')).split(',').map((x) => Number(x.trim())) : [undefined];
       if (times.some((t) => t !== undefined && !(t >= 0))) { console.error('--time needs seconds >= 0, e.g. --time 1.5 or --time 0,1,2'); process.exit(1); }
+      if (B('base') && S('time') != null) { console.error('--base and --time cannot be combined: --base removes the animation, --time renders one moment of it'); process.exit(1); }
       for (const t of times) {
-        const r = await call('export_node', { nodeId: node, scale: N('scale') ?? 1, format: S('format'), time: t });
+        const r = await call('export_node', { nodeId: node, scale: N('scale') ?? 1, format: S('format'), time: t, opaque: B('opaque'), unclipped: B('unclipped'), base: B('base') });
         const file = times.length > 1 ? out.replace(/(\.[a-z]+)?$/i, (ext) => `_t${t}${ext || ''}`) : out;
         const p = writeOut(file, Buffer.from(r.base64, 'base64'));
         const at = t !== undefined ? `, at ${t}s: ${r.animated} animated layer(s)${r.skipped ? ', not baked: ' + r.skipped.join(' ') : ''}` : '';
-        console.log(`Wrote: ${p}  (${r.format} @${r.scale}x, design size ${r.designW}x${r.designH}${r.forcedVisible ? ', temporarily unhidden' : ''}${at})`);
+        console.log(`Wrote: ${p}  (${r.format} @${r.scale}x, design size ${r.designW}x${r.designH}${notes(r)}${at})`);
       }
       break;
     }
@@ -242,13 +253,13 @@ async function main() {
       const mf = S('manifest');
       if (!mf) { console.error('batch requires --manifest <file.json>'); process.exit(1); }
       const items = JSON.parse(readFileSync(resolve(ROOT, mf), 'utf8'));
-      const r = await call('export_nodes', { nodes: items, scale: N('scale') ?? 1, format: S('format'), time: N('time') });
+      const r = await call('export_nodes', { nodes: items, scale: N('scale') ?? 1, format: S('format'), time: N('time'), opaque: B('opaque'), unclipped: B('unclipped'), base: B('base') });
       let ok = 0;
       for (const it of r.results) {
         if (it.error) { console.error(`  Failed ${it.nodeId}: ${it.error}`); continue; }
         if (!it.out) { console.error(`  Skipped ${it.nodeId}: no out path in manifest`); continue; }
         const p = writeOut(it.out, Buffer.from(it.base64, 'base64'));
-        console.log(`  ${it.name} → ${p}  (${it.designW}x${it.designH} @${it.scale}x${it.forcedVisible ? ', temporarily unhidden' : ''})`);
+        console.log(`  ${it.name} → ${p}  (${it.designW}x${it.designH} @${it.scale}x${notes(it)})`);
         ok++;
       }
       console.log(`\nBatch export done: ${ok}/${r.count}`);
