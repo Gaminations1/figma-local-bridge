@@ -115,6 +115,36 @@ effects/layout/exportSettings/renderBounds`, in depth-first order.
 
 `opaque` / `unclipped` / `base` per item override the batch's `--opaque` / `--unclipped` / `--base` flags.
 
+## Text overflow audit
+
+Checks every visible text layer under a node and prints the ones that will not fit:
+
+```bash
+bun bridge/cli.ts audit --node 7123:26830                 # problems only
+bun bridge/cli.ts audit --node 7123:26830 --grow 1.3      # as if every text were 30% longer (translations)
+bun bridge/cli.ts audit --node 7123:26830 --all --out audit_levelend   # every text, and save JSON
+```
+
+| Code | Means |
+|---|---|
+| `TOO_TALL` | Fixed-size box: the wrapped text needs more height than the box has |
+| `WORD_TOO_WIDE` | One word is wider than the box, so it breaks mid-word |
+| `GROWS_OUTSIDE` | Auto-width text (with `--grow`) gets wide enough to leave the audited node |
+| `TRUNCATES` | Truncation is on; says whether the text is cut now |
+| `MAX_LINES` | A line limit is set |
+| `CLIPPED` | A frame with "clip content" cuts the text box |
+| `OUTSIDE_FRAME` | The text box extends outside the audited node |
+| `MISSING_FONT` | The font is not installed, so it was not measured |
+| `NOT_MEASURED` | Dev Mode (read-only) or the font failed to load |
+
+Text is measured on hidden temporary copies, which are deleted again (one undo step), so the file
+does not change. `--grow` pads each text by repeating its own characters, so letter widths stay
+realistic; text without letters (numbers, symbols) is left as is. Hidden layers and layers under opacity 0 are skipped unless `--include-hidden`. The exit
+code is 2 when any text is cut, overflows or could not be measured, so scripts can fail on it.
+
+The idea comes from the `auditTextOverflow` tool in
+[david-buck/figma-local-bridge](https://github.com/david-buck/figma-local-bridge) (MIT).
+
 ## Plugin panel
 
 The panel is a small bar showing the connection status. Click **Hide** to hide it: the bridge keeps

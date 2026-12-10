@@ -379,6 +379,148 @@ function stripTracks(orig, cl) {
   return n;
 }
 
+// ---------- Text overflow audit ----------
+// For every text layer under a node: does the text fit its box, does a single word fit its width, is
+// it cut by truncation / max lines / a clipping frame, and is its font installed? Text is measured on
+// hidden temporary copies (one undo step), so the file is left unchanged. `grow` pads each text to
+// grow x its length first, to check fit for longer translations.
+
+function boxOf(b) { return b ? { x: r2(b.x), y: r2(b.y), w: r2(b.width), h: r2(b.height) } : undefined; }
+
+function inside(outer, inner, tol) {
+  return inner.x >= outer.x - tol && inner.y >= outer.y - tol
+    && inner.x + inner.width <= outer.x + outer.width + tol
+    && inner.y + inner.height <= outer.y + outer.height + tol;
+}
+
+/** Visible unless the text or an ancestor (up to root) is hidden or at opacity 0. */
+function shownWithin(root, node) {
+  let cur = node;
+  while (cur) {
+    if (cur.visible === false) return false;
+    if (typeof cur.opacity === 'number' && cur.opacity === 0) return false;
+    if (cur === root || cur.id === root.id) break;
+    cur = cur.parent;
+  }
+  return true;
+}
+
+/** Pads text with letters to `grow` x its length by repeating its own characters (keeps the script and letter widths). */
+function grownText(text, grow) {
+  if (!(grow > 1) || !text || !/\p{L}/u.test(text)) return text; // numbers / symbols are not translated
+  const target = Math.ceil(text.length * grow);
+  let out = text;
+  let i = 0;
+  while (out.length < target) { const c = text[i % text.length]; out += c === '\n' ? ' ' : c; i++; }
+  return out;
+}
+
+function longestWord(text) {
+  let best = '';
+  for (const w of String(text).split(/\s+/)) if (w.length > best.length) best = w;
+  return best;
+}
+
+/** Height the text needs at its box width, its single-line width, and its longest word's width. */
+function measureText(node, page, text) {
+  const probe = node.clone();
+  page.appendChild(probe);
+  try {
+    probe.visible = false;
+    probe.x = -100000; probe.y = -100000;
+    if (text !== node.characters) probe.characters = text;
+    probe.textAutoResize = 'NONE';
+    probe.resize(Math.max(1, node.width), Math.max(1, node.height));
+    probe.textAutoResize = 'HEIGHT';
+    const needH = probe.height;
+    probe.textAutoResize = 'WIDTH_AND_HEIGHT';
+    const lineW = probe.width;
+    const word = longestWord(text);
+    let wordW = 0;
+    if (word) { probe.characters = word; wordW = probe.width; }
+    return { needH: needH, lineW: lineW, word: word, wordW: wordW };
+  } finally {
+    probe.remove();
+  }
+}
+
+async function auditText(rootId, opts) {
+  const root = await getNode(rootId);
+  if (!root) throw new Error('node not found: ' + rootId);
+  const all = root.type === 'TEXT' ? [root]
+    : ('findAllWithCriteria' in root ? root.findAllWithCriteria({ types: ['TEXT'] }) : []);
+  const texts = opts.includeHidden ? all : all.filter((n) => shownWithin(root, n));
+  const grow = Number(opts.grow) > 1 ? Number(opts.grow) : 1;
+  const canMeasure = figma.editorType !== 'dev';
+  const page = pageOf(root);
+  const rootBox = root.absoluteBoundingBox;
+  const tol = 0.5;
+  const results = [];
+
+  if (canMeasure && typeof figma.commitUndo === 'function') figma.commitUndo();
+  try {
+    for (const node of texts) {
+      const issues = [];
+      const box = node.absoluteBoundingBox;
+      const mode = node.textAutoResize;
+      const text = grownText(node.characters, grow);
+      let m = null;
+      if (node.hasMissingFont) issues.push({ code: 'MISSING_FONT', msg: 'font not installed; measurement skipped' });
+      else if (!canMeasure) issues.push({ code: 'NOT_MEASURED', msg: 'Dev Mode is read-only; open a file you can edit to measure' });
+      else {
+        try { await loadNodeFonts(node); m = measureText(node, page, text); }
+        catch (e) { issues.push({ code: 'NOT_MEASURED', msg: String((e && e.message) || e) }); }
+      }
+      if (m) {
+        if ((mode === 'NONE' || mode === 'TRUNCATE') && m.needH > node.height + tol) {
+          issues.push({ code: 'TOO_TALL', msg: 'needs ' + r2(m.needH) + 'px height, box is ' + r2(node.height) + 'px' });
+        }
+        if (mode !== 'WIDTH_AND_HEIGHT' && m.wordW > node.width + tol) {
+          issues.push({ code: 'WORD_TOO_WIDE', msg: '"' + m.word.slice(0, 30) + '" is ' + r2(m.wordW) + 'px wide, box is ' + r2(node.width) + 'px (breaks mid-word)' });
+        }
+        if (mode === 'WIDTH_AND_HEIGHT' && grow > 1 && box && rootBox) {
+          const grownBox = { x: box.x, y: box.y, width: m.lineW, height: box.height };
+          if (!inside(rootBox, grownBox, tol)) issues.push({ code: 'GROWS_OUTSIDE', msg: 'auto-width text grows to ' + r2(m.lineW) + 'px and leaves the audited frame' });
+        }
+      }
+      if (node.textTruncation === 'ENDING' || mode === 'TRUNCATE') {
+        issues.push({ code: 'TRUNCATES', msg: m && m.needH > node.height + tol ? 'text is cut with an ellipsis' : 'truncation is on (fits now)' });
+      }
+      if (node.maxLines != null) issues.push({ code: 'MAX_LINES', msg: 'limited to ' + node.maxLines + ' line(s)' });
+      if (box && rootBox && node !== root && !inside(rootBox, box, tol)) issues.push({ code: 'OUTSIDE_FRAME', msg: 'box extends outside the audited node' });
+      if (box) {
+        let cur = node.parent;
+        while (cur && cur.type !== 'PAGE' && cur.type !== 'DOCUMENT') {
+          if (cur.clipsContent && cur.absoluteBoundingBox && !inside(cur.absoluteBoundingBox, box, tol)) {
+            issues.push({ code: 'CLIPPED', msg: 'cut by clipping frame "' + cur.name + '" (' + cur.id + ')' });
+          }
+          if (cur === root || cur.id === root.id) break;
+          cur = cur.parent;
+        }
+      }
+      const sizes = node.characters.length ? node.getStyledTextSegments(['fontSize']).map((g) => g.fontSize) : [node.fontSize];
+      results.push({
+        id: node.id, name: node.name,
+        text: node.characters.length > 80 ? node.characters.slice(0, 77) + '...' : node.characters,
+        box: boxOf(box), autoResize: mode,
+        fontSizes: Array.from(new Set(sizes)).filter((v) => typeof v === 'number'),
+        visible: shownWithin(root, node),
+        need: m ? { height: r2(m.needH), lineWidth: r2(m.lineW), longestWord: m.word, wordWidth: r2(m.wordW) } : undefined,
+        issues: issues,
+      });
+    }
+  } finally {
+    if (canMeasure && typeof figma.commitUndo === 'function') figma.commitUndo();
+  }
+
+  return {
+    rootId: root.id, rootName: root.name, grow: grow,
+    textCount: results.length, skippedHidden: all.length - texts.length,
+    issueCount: results.reduce((n, r) => n + r.issues.length, 0),
+    texts: results,
+  };
+}
+
 // ---------- Export at a point on the timeline ----------
 // Figma's export renders the static design, not a moment of the animation, and the plugin API has no
 // playhead. So: clone the node, bake each animated layer's value at time t into the clone's static
@@ -1775,6 +1917,9 @@ async function handle(cmd, p) {
 
     case 'export_node':
       return await exportOne(p.nodeId, p);
+
+    case 'audit_text':
+      return await auditText(p.nodeId, { includeHidden: !!p.includeHidden, grow: p.grow });
 
     /** Batch export: many nodes in one round trip, instead of one WebSocket call per image */
     case 'export_nodes': {

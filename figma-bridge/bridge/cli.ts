@@ -53,6 +53,10 @@ const USAGE = `Usage:
       --base       ignore keyframe tracks: layers render their own design values (not with --time)
   bun bridge/cli.ts batch  --manifest <file.json> [--opaque] [--unclipped] [--base]   (per item: "opaque", "unclipped", "base")
   bun bridge/cli.ts tracks --node <id> [--shallow] [--out <label>]   keyframe tracks (motion)
+  bun bridge/cli.ts audit  --node <id> [--grow <x>] [--include-hidden] [--all] [--out <label>]
+      text overflow check: too tall for its box, a word wider than its box, truncation / max lines,
+      clipped by a frame, outside the node, missing font. Measured on hidden copies; file unchanged.
+      --grow 1.3  pad every text to 1.3x its length first (longer translations)
 
 Plugin panel (the bridge keeps working while hidden):
   bun bridge/cli.ts panel  hide | show | stop
@@ -221,6 +225,24 @@ async function main() {
         console.log(`  ${n.id.padEnd(16)}${String(n.type).padEnd(11)}${size.padEnd(12)}${n.name}${extra ? '  · ' + extra : ''}`);
         if (n.path) console.log(`  ${' '.repeat(16)}└ ${n.path}`);
       }
+      break;
+    }
+
+    case 'audit': {
+      const node = S('node');
+      if (!node) throw new Error('audit needs --node <id>');
+      const grow = N('grow');
+      const r = await call('audit_text', { nodeId: node, includeHidden: !!flags['include-hidden'], grow });
+      const flagged = r.texts.filter((t: any) => t.issues.length);
+      console.log(`${r.rootName}  —  ${r.textCount} text layer(s)${r.skippedHidden ? `, ${r.skippedHidden} hidden skipped` : ''}`
+        + `${r.grow > 1 ? `, text grown ${r.grow}x` : ''}  —  ${flagged.length} with issues`);
+      for (const t of flags.all ? r.texts : flagged) {
+        const box = t.box ? `${t.box.w}x${t.box.h}` : '-';
+        console.log(`  ${t.id.padEnd(16)}${box.padEnd(14)}${String(t.autoResize).padEnd(18)}"${String(t.text).replace(/\n/g, ' ').slice(0, 40)}"  (${t.name})`);
+        for (const i of t.issues) console.log(`      ${i.code.padEnd(15)} ${i.msg}`);
+      }
+      if (S('out')) console.log('Wrote: ' + writeOut(join('out', 'figma', S('out') + '.json'), JSON.stringify(r, null, 2)));
+      if (flagged.some((t: any) => t.issues.some((i: any) => !['TRUNCATES', 'MAX_LINES'].includes(i.code) || /cut/.test(i.msg)))) process.exitCode = 2;
       break;
     }
 
