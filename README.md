@@ -129,9 +129,12 @@ calling the Figma MCP server or the REST API.
 ## Security
 
 - The relay listens on `localhost` only, so other devices on your network cannot connect.
-- Every client must send the secret token from `.bridge-token` (readable only by you). Web pages open
-  in your browser cannot read or edit your file. Set `FIGMA_BRIDGE_TOKEN` to use your own token, or
-  delete the file and restart the relay to make a new one.
+- Every client must send a secret token. The relay creates it on first start in `.bridge-token`
+  (readable only by you) and the command-line tool reads it from there, so there is nothing to set
+  up. Web pages open in your browser cannot read or edit your file. Delete the file and restart the
+  relay to make a new token.
+- Optional: set the `FIGMA_BRIDGE_TOKEN` environment variable to choose your own token. When it is
+  set, the relay and the command-line tool use it instead of `.bridge-token`.
 - Plugin connections from web-page origins are refused.
 - The plugin's network access is limited to `ws://localhost:3056` in its manifest.
 - `.bridge-token` and the `out/` folder are in `.gitignore`. Do not commit them.

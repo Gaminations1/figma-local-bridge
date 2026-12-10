@@ -271,7 +271,9 @@ no code is ever sent to the plugin.
 - The relay listens on `localhost` only.
 - Clients must send a secret token. The relay creates it on first start in `figma-bridge/.bridge-token`
   (readable only by you); the CLI reads it from there. Web pages open in your browser cannot read or
-  edit your file. Set `FIGMA_BRIDGE_TOKEN` to use your own token.
+  edit your file. Nothing to set up.
+- Optional: set `FIGMA_BRIDGE_TOKEN` to choose your own token; the relay and the CLI then use it
+  instead of `.bridge-token`.
 - Plugin connections from web-page origins are refused.
 - Delete `.bridge-token` and restart the relay to make a new token.
 
