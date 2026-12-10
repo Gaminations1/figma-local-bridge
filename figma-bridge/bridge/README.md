@@ -195,6 +195,8 @@ bun bridge/cli.ts edit   --json '[{"op":"set","node":"12:34","props":{"visible":
 | `move` | `node`, `child?`, `parent`, `index?` | Move into another frame/group |
 | `group` | `nodes`, `name?`, `as?` | Group layers |
 | `delete` | `node` | Remove a layer |
+| `rescale` | `node`, `child?`, `scale` | Scale a layer and everything in it (strokes, effects, text) |
+| `flip` | `node`, `child?`, `axis` (`x` or `y`) | Mirror a layer around its own centre; it stays in place |
 | `select` | `nodes` | Select and zoom to layers in Figma |
 
 `parent` defaults to the current page. `as: "card"` names a new layer so later operations in the

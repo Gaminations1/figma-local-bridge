@@ -1571,6 +1571,29 @@ async function runOps(ops, apply, ctx) {
           break;
         }
 
+        case 'flip': {
+          // { op:'flip', node, child?, axis:'x'|'y' } -> mirror the layer around its own centre; it stays in place
+          let node = await resolve(o.node, 'node');
+          if (o.child != null && !node.__dry) node = descend(node, o.child);
+          const axis = String(o.axis || 'x').toLowerCase();
+          if (axis !== 'x' && axis !== 'y') throw new Error("flip: axis must be 'x' or 'y'");
+          if (!node.__dry && !('relativeTransform' in node)) throw new Error('flip does not apply to ' + node.type);
+          const from = describe(node);
+          if (apply) {
+            const [[a, b, tx], [c, d, ty]] = node.relativeTransform;
+            const corners = [[0, 0], [node.width, 0], [0, node.height], [node.width, node.height]]
+              .map(([u, v]) => [a * u + b * v + tx, c * u + d * v + ty]);
+            const cx = (Math.min(...corners.map((q) => q[0])) + Math.max(...corners.map((q) => q[0]))) / 2;
+            const cy = (Math.min(...corners.map((q) => q[1])) + Math.max(...corners.map((q) => q[1]))) / 2;
+            node.relativeTransform = axis === 'x'
+              ? [[-a, -b, 2 * cx - tx], [c, d, ty]]
+              : [[a, b, tx], [-c, -d, 2 * cy - ty]];
+            ctx.mutated = true;
+          }
+          results.push(Object.assign({ i: i + 1, op: 'flip', changes: [{ prop: 'flip', to: axis }] }, from));
+          break;
+        }
+
         case 'keyframes': {
           // { op:'keyframes', node, child?, property:'OPACITY', keys:[{ t:1.2, v:0, ease?:'EASE_OUT' }], base? }
           // Replaces that property's whole track. v: number, or {x, y} for *_XY properties.
@@ -1691,7 +1714,7 @@ async function runOps(ops, apply, ctx) {
 }
 
 // Ops that understand { child } (a descendant name or path below node)
-const CHILD_OPS = ['set', 'duplicate', 'move', 'delete', 'keyframes', 'untrack', 'retime', 'retext', 'setin', 'rescale', 'children', 'prop', 'setprops', 'recolor'];
+const CHILD_OPS = ['set', 'duplicate', 'move', 'delete', 'keyframes', 'untrack', 'retime', 'retext', 'setin', 'rescale', 'flip', 'children', 'prop', 'setprops', 'recolor'];
 
 // ---------- Group guard ----------
 // Figma groups can shift the other children of a group (and of enclosing groups) while an edit
@@ -1746,7 +1769,7 @@ async function snapshotGroups(o, resolve, descend) {
 function restoreGroups(snap, o, refs, target) {
   const meant = new Set();
   const geo = o.props && ['x', 'y', 'width', 'height', 'rotation'].some((k) => k in o.props);
-  if (o.op === 'move' || ((o.op === 'set' || o.op === 'rescale') && geo)) {
+  if (o.op === 'move' || o.op === 'flip' || o.op === 'rescale' || (o.op === 'set' && geo)) {
     // the moved layer itself may change; resolve by id (refs hold "$name" layers)
     const id = typeof o.node === 'string' && o.node[0] === '$' ? refs[o.node.slice(1)] && refs[o.node.slice(1)].id : o.node;
     if (id && o.child == null) meant.add(String(id));
