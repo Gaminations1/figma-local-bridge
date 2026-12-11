@@ -160,6 +160,19 @@ function extract(node, parentBox) {
     } catch (e) { /* leave unmeasured */ }
   }
 
+  // Rotation and flips: absX/absY/w/h are the axis-aligned box, which is not enough to rebuild a
+  // rotated or mirrored layer. Only reported when the layer is not plain upright.
+  if ('rotation' in node && typeof node.rotation === 'number' && Math.abs(node.rotation) > 0.01) rec.rotation = r2(node.rotation);
+  if ('absoluteTransform' in node && node.absoluteTransform) {
+    const t = node.absoluteTransform;
+    const det = t[0][0] * t[1][1] - t[0][1] * t[1][0];
+    if (det < 0) rec.flipped = true;
+    if (rec.rotation !== undefined || det < 0) {
+      const r4 = (v) => Math.round(v * 10000) / 10000;
+      rec.transform = [[r4(t[0][0]), r4(t[0][1]), r2(t[0][2])], [r4(t[1][0]), r4(t[1][1]), r2(t[1][2])]];
+    }
+  }
+
   if ('clipsContent' in node && node.clipsContent === true) rec.clips = true;
   if ('visible' in node && node.visible === false) rec.hidden = true;
   if ('opacity' in node && node.opacity !== undefined && node.opacity !== 1) rec.opacity = r2(node.opacity);
@@ -315,6 +328,9 @@ async function exportOne(nodeId, opts) {
   const settings = format === 'SVG'
     ? { format: 'SVG' }
     : { format: format, constraint: { type: 'SCALE', value: opts.scale || 1 } };
+  // absBounds: the image covers exactly the layer's box (shadows outside it are cut, nothing is added),
+  // so a pixel in the file maps to the design by scale alone. Used by atlas and 9-slice exports.
+  if (opts.absBounds) settings.useAbsoluteBounds = true;
 
   const opaque = !!opts.opaque;
   const unclipped = !!opts.unclipped;
@@ -1131,6 +1147,7 @@ async function runOps(ops, apply, ctx) {
       const before = results.length;
       lastMade = null;
       await runOne(o, i);
+      if (apply) ctx.done = i + 1;
       if (guard) {
         let target = ['create', 'duplicate', 'instance'].indexOf(o.op) >= 0 ? lastMade : null;
         if (!target && o.node != null && o.child == null && o.op === 'set') { try { target = await resolve(o.node, 'node'); } catch (e) { target = null; } }
@@ -1172,7 +1189,7 @@ async function runOps(ops, apply, ctx) {
             node = planned(type, o.props && o.props.name);
           } else {
             node = CREATORS[type]();
-            ctx.mutated = true;
+            ctx.mutated = true; ctx.created.push(node);
             insertInto(parent, node, o.index);
             if (type === 'TEXT') { await figma.loadFontAsync(DEFAULT_FONT); node.fontName = DEFAULT_FONT; }
           }
@@ -1191,7 +1208,7 @@ async function runOps(ops, apply, ctx) {
           if (!apply) node = planned('FRAME', o.props && o.props.name);
           else {
             node = figma.createNodeFromSvg(o.svg);
-            ctx.mutated = true;
+            ctx.mutated = true; ctx.created.push(node);
             insertInto(parent, node, o.index);
           }
           const changes = await applyProps(node, o.props, apply, ctx);
@@ -1217,7 +1234,7 @@ async function runOps(ops, apply, ctx) {
           } else {
             if (!comp) comp = await figma.importComponentByKeyAsync(o.componentKey);
             node = comp.createInstance();
-            ctx.mutated = true;
+            ctx.mutated = true; ctx.created.push(node);
             insertInto(parent, node, o.index);
           }
           const changes = await applyProps(node, o.props, apply, ctx);
@@ -1439,6 +1456,17 @@ async function runOps(ops, apply, ctx) {
           for (const s of await figma.getLocalPaintStylesAsync()) changes.push({ prop: 'paintStyle', to: { id: s.id, name: s.name, paints: s.paints.map((p) => p.type === 'SOLID' ? col2hex(p.color) + (p.opacity < 1 ? '@' + p.opacity.toFixed(2) : '') : p.type) } });
           for (const s of await figma.getLocalTextStylesAsync()) changes.push({ prop: 'textStyle', to: { id: s.id, name: s.name, font: s.fontName, size: s.fontSize, lineHeight: s.lineHeight, letterSpacing: s.letterSpacing } });
           for (const s of await figma.getLocalEffectStylesAsync()) changes.push({ prop: 'effectStyle', to: { id: s.id, name: s.name, effects: s.effects.map((e) => e.type) } });
+          // components: sets with their property definitions; loose components (variants are counted in their set)
+          for (const c of figma.root.findAllWithCriteria({ types: ['COMPONENT_SET', 'COMPONENT'] })) {
+            if (c.type === 'COMPONENT' && c.parent && c.parent.type === 'COMPONENT_SET') continue;
+            const defs = {};
+            try {
+              const d = c.componentPropertyDefinitions || {};
+              for (const k in d) defs[k.split('#')[0]] = d[k].type === 'VARIANT' ? d[k].variantOptions : d[k].type + '=' + JSON.stringify(d[k].defaultValue);
+            } catch (e) { /* a component with errors has no definitions */ }
+            changes.push({ prop: c.type === 'COMPONENT_SET' ? 'componentSet' : 'component', to: { id: c.id, name: c.name, page: (pageOf(c) || {}).name,
+              variants: c.type === 'COMPONENT_SET' ? c.children.length : undefined, props: Object.keys(defs).length ? defs : undefined } });
+          }
           const root = o.node ? await figma.getNodeByIdAsync(o.node) : figma.currentPage;
           let styled = 0, bound = 0, total = 0;
           const walk = (n) => {
@@ -1534,6 +1562,65 @@ async function runOps(ops, apply, ctx) {
           break;
         }
 
+        case 'swap': {
+          // { op:'swap', node, child?, component | componentKey } -> change an instance's main component.
+          // Figma keeps the overrides whose layers still exist in the new component (same names / structure).
+          let node = await resolve(o.node, 'node');
+          if (o.child != null && !node.__dry) node = descend(node, o.child);
+          if (!node.__dry && node.type !== 'INSTANCE') throw new Error('swap needs an INSTANCE, got ' + node.type);
+          let comp = null;
+          if (o.component != null) {
+            comp = await resolve(o.component, 'component');
+            if (comp.type === 'COMPONENT_SET') comp = comp.defaultVariant;
+            if (!comp.__dry && (!comp || comp.type !== 'COMPONENT')) throw new Error('component must be a component or component set');
+          } else if (typeof o.componentKey !== 'string') throw new Error('give "component" (node id) or "componentKey" (library key)');
+          let from = '(planned)';
+          if (!node.__dry) { const m = await node.getMainComponentAsync(); from = m ? m.name + ' [' + m.id + ']' : '(none)'; }
+          if (apply) {
+            if (!comp) comp = await figma.importComponentByKeyAsync(o.componentKey);
+            node.swapComponent(comp);
+            ctx.mutated = true;
+          }
+          const to = comp ? comp.name + (comp.__dry ? '' : ' [' + comp.id + ']') : 'library ' + o.componentKey;
+          results.push(Object.assign({ i: i + 1, op: 'swap', changes: [{ prop: 'mainComponent', from: from, to: to }] }, describe(node)));
+          break;
+        }
+
+        case 'replace': {
+          // { op:'replace', nodes:[ids] | node, component, resize?, keepName? } -> each target becomes an instance of
+          // component in its place (same parent, order and position). The targets are deleted. resize: true sizes
+          // each instance to its target. Nothing checks that a target looks like the component: preview first.
+          const targets = [];
+          for (const r of (o.nodes || (o.node != null ? [o.node] : []))) targets.push(await resolve(r, 'node'));
+          if (!targets.length) throw new Error('replace needs "nodes" (or "node")');
+          let comp = await resolve(o.component, 'component');
+          if (comp.type === 'COMPONENT_SET') comp = comp.defaultVariant;
+          if (!comp.__dry && comp.type !== 'COMPONENT') throw new Error('component must be a component or component set');
+          for (const t of targets) {
+            checkRemovable(t);
+            if (t === comp || (!t.__dry && !comp.__dry && (t.id === comp.id || ('findOne' in t && t.findOne((n) => n.id === comp.id)))))
+              throw new Error('cannot replace ' + t.name + ': it is (or contains) the component itself');
+            const changes = [{ prop: 'becomes', to: 'instance of ' + comp.name }];
+            const was = describe(t);
+            let made = null;
+            if (apply) {
+              const parent = t.parent;
+              const idx = parent.children.indexOf(t);
+              made = comp.createInstance();
+              ctx.mutated = true; ctx.created.push(made);
+              parent.insertChild(idx, made);
+              made.x = t.x; made.y = t.y;
+              if (o.resize && 'resize' in made) made.resize(Math.max(0.01, t.width), Math.max(0.01, t.height));
+              if (o.keepName !== false) made.name = t.name;
+              if (o.as) remember({ as: o.as + '_' + (targets.indexOf(t) + 1) }, made);
+              changes.push({ prop: 'new id', to: made.id });
+              t.remove();
+            }
+            results.push(Object.assign({ i: i + 1, op: 'replace', changes: changes }, was));
+          }
+          break;
+        }
+
         case 'duplicate': {
           let src = await resolve(o.node, 'node');
           if (o.child != null && !src.__dry) src = descend(src, o.child);
@@ -1545,7 +1632,7 @@ async function runOps(ops, apply, ctx) {
             node = planned(src.type, src.name);
           } else {
             node = src.clone();
-            ctx.mutated = true;
+            ctx.mutated = true; ctx.created.push(node);
             if (parent) insertInto(parent, node, o.index);
             else {
               // Figma's clone() lands on the page: keep the copy next to its source (same section / frame / group),
@@ -1764,7 +1851,7 @@ async function runOps(ops, apply, ctx) {
 }
 
 // Ops that understand { child } (a descendant name or path below node)
-const CHILD_OPS = ['set', 'duplicate', 'move', 'delete', 'keyframes', 'untrack', 'retime', 'retext', 'setin', 'rescale', 'flip', 'children', 'prop', 'setprops', 'recolor'];
+const CHILD_OPS = ['set', 'swap', 'duplicate', 'move', 'delete', 'keyframes', 'untrack', 'retime', 'retext', 'setin', 'rescale', 'flip', 'children', 'prop', 'setprops', 'recolor'];
 
 // ---------- Group guard ----------
 // Figma groups can shift the other children of a group (and of enclosing groups) while an edit
@@ -1867,6 +1954,364 @@ function restoreGroups(snap, o, refs, target) {
  */
 async function loadAllPages() {
   if (typeof figma.loadAllPagesAsync === 'function') await figma.loadAllPagesAsync();
+}
+
+// ============================================================
+// Font inventory
+// ============================================================
+
+/** Every font family/style used by text under a node (or the whole file), with node counts and installed state. */
+async function fontInventory(p) {
+  await loadAllPages();
+  const root = p.nodeId ? await getNode(p.nodeId) : figma.root;
+  if (!root) throw new Error('node not found: ' + p.nodeId);
+  const texts = root.type === 'TEXT' ? [root] : root.findAllWithCriteria({ types: ['TEXT'] });
+  const avail = new Set((await figma.listAvailableFontsAsync()).map((f) => f.fontName.family + '|' + f.fontName.style));
+  const byFont = {};
+  for (const t of texts) {
+    let segs;
+    try { segs = t.getStyledTextSegments(['fontName', 'fontSize']); } catch (e) { segs = []; }
+    const seen = new Set();
+    for (const s of segs) {
+      const k = s.fontName.family + '|' + s.fontName.style;
+      const f = byFont[k] || (byFont[k] = { family: s.fontName.family, style: s.fontName.style, nodes: 0, chars: 0, sizes: {}, sample: [] });
+      f.chars += s.end - s.start;
+      f.sizes[r2(s.fontSize)] = 1;
+      if (!seen.has(k)) { seen.add(k); f.nodes++; if (f.sample.length < 3) f.sample.push(t.id); }
+    }
+  }
+  const fonts = Object.keys(byFont).map((k) => {
+    const f = byFont[k];
+    return { family: f.family, style: f.style, installed: avail.has(k), nodes: f.nodes, chars: f.chars,
+      sizes: Object.keys(f.sizes).map(Number).sort((a, b) => a - b), sample: f.sample };
+  }).sort((a, b) => b.nodes - a.nodes);
+  return { rootId: root.id, rootName: root.name, textCount: texts.length, fonts: fonts };
+}
+
+// ============================================================
+// Unity exports: component states, sprite atlas, 9-slice
+// ============================================================
+
+/** One export per variant of a COMPONENT_SET (or per visible child of a frame), named by its properties. */
+async function exportStates(p) {
+  await loadAllPages();
+  const root = await getNode(p.nodeId);
+  if (!root) throw new Error('node not found: ' + p.nodeId);
+  if (!('children' in root)) throw new Error(root.type + ' has no children to export as states');
+  const isSet = root.type === 'COMPONENT_SET';
+  const out = [];
+  for (const c of root.children) {
+    if (!isSet && c.visible === false && !p.includeHidden) continue;
+    const props = isSet ? (c.variantProperties || {}) : null;
+    // where: {"Size":"L"} keeps only matching variants
+    if (isSet && p.where && Object.keys(p.where).some((k) => props[k] !== p.where[k])) continue;
+    const r = await exportOne(c.id, { format: p.format, scale: p.scale, opaque: p.opaque, unclipped: p.unclipped, base: p.base });
+    r.props = props || undefined;
+    out.push(r);
+  }
+  if (!out.length) throw new Error('no states to export under ' + root.name);
+  return { rootId: root.id, rootName: root.name, isSet: isSet,
+    props: isSet ? Object.keys(root.componentPropertyDefinitions || {}).map((k) => k.split('#')[0]) : undefined, states: out };
+}
+
+/** Sprite sheet: the frame as one image (exactly its box) plus each visible direct child's rect in design units. */
+async function exportAtlas(p) {
+  await loadAllPages();
+  const root = await getNode(p.nodeId);
+  if (!root) throw new Error('node not found: ' + p.nodeId);
+  if (!('children' in root)) throw new Error(root.type + ' has no children: the sheet frame\'s direct children are the sprites');
+  const box = root.absoluteBoundingBox;
+  const sprites = [];
+  const names = {};
+  for (const c of root.children) {
+    if (c.visible === false) continue;
+    const b = c.absoluteBoundingBox;
+    if (!b) continue;
+    names[c.name] = (names[c.name] || 0) + 1;
+    sprites.push({ id: c.id, name: c.name, x: b.x - box.x, y: b.y - box.y, w: b.width, h: b.height,
+      outside: b.x < box.x - 0.01 || b.y < box.y - 0.01 || b.x + b.width > box.x + box.width + 0.01 || b.y + b.height > box.y + box.height + 0.01 });
+  }
+  const img = await exportOne(root.id, { format: 'PNG', scale: p.scale, absBounds: true, opaque: p.opaque });
+  return { image: img, frame: { w: box.width, h: box.height }, sprites: sprites,
+    duplicateNames: Object.keys(names).filter((n) => names[n] > 1) };
+}
+
+/**
+ * 9-slice: the node as one image (exactly its box) plus its insets in design units. Insets come from
+ * p.insets {top,right,bottom,left}, else from a child named "9slice" (a rectangle drawn over the part that
+ * stretches; hidden while exporting), else from the corner radius plus stroke.
+ */
+async function export9(p) {
+  await loadAllPages();
+  const node = await getNode(p.nodeId);
+  if (!node) throw new Error('node not found: ' + p.nodeId);
+  const box = node.absoluteBoundingBox;
+  let insets = p.insets || null, source = 'given';
+  let marker = null;
+  if (!insets && 'children' in node) {
+    marker = node.findOne((n) => n.name.toLowerCase() === '9slice');
+    if (marker) {
+      const m = marker.absoluteBoundingBox;
+      insets = { top: m.y - box.y, left: m.x - box.x, right: box.x + box.width - (m.x + m.width), bottom: box.y + box.height - (m.y + m.height) };
+      source = 'child "9slice"';
+    }
+  }
+  if (!insets) {
+    const rad = 'topLeftRadius' in node ? [node.topLeftRadius, node.topRightRadius, node.bottomRightRadius, node.bottomLeftRadius] : [0, 0, 0, 0];
+    const sw = 'strokeWeight' in node && typeof node.strokeWeight === 'number' && Array.isArray(node.strokes) && node.strokes.length ? node.strokeWeight : 0;
+    if (!rad.some((v) => v > 0) && !sw) throw new Error('9-slice: no insets. Pass --insets top,right,bottom,left, or add a child named "9slice" over the stretchable middle');
+    insets = { top: Math.max(rad[0], rad[1]) + sw, right: Math.max(rad[1], rad[2]) + sw, bottom: Math.max(rad[2], rad[3]) + sw, left: Math.max(rad[0], rad[3]) + sw };
+    source = 'corner radius' + (sw ? ' + stroke' : '');
+  }
+  for (const k of ['top', 'right', 'bottom', 'left']) {
+    if (!(insets[k] >= -0.01)) throw new Error('9-slice: inset ' + k + ' is ' + insets[k] + ' (the "9slice" child must sit inside the node)');
+    insets[k] = Math.max(0, insets[k]);
+  }
+  if (insets.left + insets.right > box.width + 0.01 || insets.top + insets.bottom > box.height + 0.01)
+    throw new Error('9-slice: insets are larger than the node (' + box.width + 'x' + box.height + ')');
+  const wasVisible = marker ? marker.visible : null;
+  if (marker) marker.visible = false;
+  try {
+    const img = await exportOne(node.id, { format: 'PNG', scale: p.scale, absBounds: true, opaque: p.opaque });
+    return { image: img, design: { w: box.width, h: box.height }, insets: insets, source: source };
+  } finally { if (marker) marker.visible = wasVisible; }
+}
+
+// ============================================================
+// Design-system lint (read-only)
+// ============================================================
+
+function luminance(c) {
+  const f = (v) => (v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
+  return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
+}
+
+/**
+ * What is painted right behind a node: the nearest layer drawn before it (an earlier sibling, or one inside
+ * an earlier sibling, at any ancestor level) that overlaps its box, else the nearest ancestor with a fill.
+ * Returns {color, from} when that layer is one opaque solid fill covering the whole box, {unknown, from}
+ * when it is something else (gradient, image, translucent, partial cover), or null when nothing is behind it.
+ */
+function backdropOf(node) {
+  const box = node.absoluteBoundingBox;
+  if (!box) return null;
+  const overlaps = (b) => b && b.x < box.x + box.width && b.x + b.width > box.x && b.y < box.y + box.height && b.y + b.height > box.y;
+  const covers = (b) => b && b.x <= box.x + 0.5 && b.y <= box.y + 0.5 && b.x + b.width >= box.x + box.width - 0.5 && b.y + b.height >= box.y + box.height - 0.5;
+  const verdict = (n) => {
+    const vis = n.fills.filter((f) => f.visible !== false);
+    const top = vis[vis.length - 1];
+    const solid = top.type === 'SOLID' && (top.opacity === undefined || top.opacity >= 0.99) && (n.opacity === undefined || n.opacity >= 0.99);
+    return solid && covers(n.absoluteBoundingBox) ? { color: top.color, from: n } : { unknown: true, from: n };
+  };
+  const painted = (n) => 'fills' in n && Array.isArray(n.fills) && n.fills.some((f) => f.visible !== false);
+  // topmost painted layer inside n (n included) that overlaps the box
+  const topmost = (n) => {
+    if (n.visible === false || !overlaps(n.absoluteBoundingBox)) return null;
+    if ('children' in n) for (let i = n.children.length - 1; i >= 0; i--) { const hit = topmost(n.children[i]); if (hit) return hit; }
+    return painted(n) ? n : null;
+  };
+  let cur = node;
+  while (cur.parent && cur.parent.type !== 'PAGE' && cur.parent.type !== 'DOCUMENT') {
+    const parent = cur.parent;
+    const sibs = parent.children;
+    for (let i = sibs.indexOf(cur) - 1; i >= 0; i--) { const hit = topmost(sibs[i]); if (hit) return verdict(hit); }
+    if (painted(parent)) return verdict(parent);
+    cur = parent;
+  }
+  return null;
+}
+
+async function lint(p) {
+  await loadAllPages();
+  const root = await getNode(p.nodeId);
+  if (!root) throw new Error('node not found: ' + p.nodeId);
+  const paintStyles = {}, colorVars = {};
+  for (const s of await figma.getLocalPaintStylesAsync()) {
+    const ps = s.paints.filter((x) => x.visible !== false);
+    if (ps.length === 1 && ps[0].type === 'SOLID' && (ps[0].opacity === undefined || ps[0].opacity >= 0.99)) (paintStyles[toHex(ps[0].color)] = paintStyles[toHex(ps[0].color)] || []).push(s.name);
+  }
+  for (const v of await figma.variables.getLocalVariablesAsync('COLOR')) {
+    for (const m in v.valuesByMode) {
+      const val = v.valuesByMode[m];
+      if (val && typeof val === 'object' && 'r' in val && (val.a === undefined || val.a >= 0.99)) {
+        const k = toHex(val);
+        colorVars[k] = colorVars[k] || [];
+        if (colorVars[k].indexOf(v.name) < 0) colorVars[k].push(v.name);
+      }
+    }
+  }
+  const literal = {};
+  const issues = [];
+  let visited = 0;
+  const add = (code, n, msg, level) => issues.push({ code: code, level: level || 'warn', id: n.id, name: n.name, msg: msg });
+  // inInstance: layers inside an instance take paints and styles from their main component, so only
+  // missing fonts and contrast are reported there
+  const visit = (n, inInstance) => {
+    visited++;
+    if (!p.includeHidden && n !== root && n.visible === false) return;
+    if (!inInstance) {
+      // an instance's own paints come from its main component too
+      for (const prop of n.type === 'INSTANCE' ? [] : ['fills', 'strokes']) {
+        if (!(prop in n) || !Array.isArray(n[prop])) continue;
+        if (prop === 'fills' ? n.fillStyleId : n.strokeStyleId) continue;
+        for (const f of n[prop]) {
+          if (f.visible === false || f.type !== 'SOLID') continue;
+          if (f.boundVariables && f.boundVariables.color) continue;
+          const k = toHex(f.color);
+          const e = literal[k] || (literal[k] = { count: 0, sample: [] });
+          e.count++;
+          if (e.sample.length < 4) e.sample.push(n.id);
+        }
+      }
+      if (n.type === 'TEXT' && n.textStyleId === figma.mixed) add('MIXED_TEXT_STYLE', n, 'only part of the text uses a text style');
+      else if (n.type === 'TEXT' && !n.textStyleId) add('NO_TEXT_STYLE', n, 'text has no text style');
+      if (n.detachedInfo) add('DETACHED', n, 'detached from a component (' + (n.detachedInfo.componentKey || n.detachedInfo.componentId || '?') + ')', 'info');
+    }
+    if (n.type === 'TEXT') {
+      if (n.hasMissingFont) add('MISSING_FONT', n, 'font not installed: ' + (isMixed(n.fontName) ? 'mixed' : n.fontName.family + ' ' + n.fontName.style), 'error');
+      const fills = Array.isArray(n.fills) ? n.fills.filter((f) => f.visible !== false) : [];
+      const tf = fills[0];
+      if (p.contrast !== false && fills.length === 1 && tf.type === 'SOLID') {
+        const bd = backdropOf(n);
+        if (bd && !bd.unknown) {
+          const a = luminance(tf.color), b = luminance(bd.color);
+          const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+          const size = isMixed(n.fontSize) ? n.getRangeFontSize(0, 1) : n.fontSize;
+          const w = styleToWeight(isMixed(n.fontName) ? n.getRangeFontName(0, 1).style : n.fontName.style) || 400;
+          const need = size >= 24 || (size >= 18.66 && w >= 700) ? 3 : 4.5;
+          const outlined = (Array.isArray(n.strokes) && n.strokes.some((s) => s.visible !== false))
+            || (n.effects || []).some((e) => e.visible !== false && e.type === 'DROP_SHADOW');
+          if (ratio < need) add('LOW_CONTRAST', n, 'contrast ' + ratio.toFixed(2) + ':1 (needs ' + need + ') on "' + bd.from.name + '" ' + toHex(bd.color)
+            + (outlined ? '; has a stroke or shadow, which may make it readable' : ''), outlined ? 'info' : 'warn');
+        }
+      }
+    }
+    if ('children' in n) for (const c of n.children) visit(c, inInstance || n.type === 'INSTANCE');
+  };
+  visit(root, root.type === 'INSTANCE');
+  const colors = Object.keys(literal).map((k) => ({ hex: k, count: literal[k].count, sample: literal[k].sample,
+    paintStyles: paintStyles[k], variables: colorVars[k] })).sort((a, b) => b.count - a.count);
+  return { rootId: root.id, rootName: root.name, visited: visited, literalColors: colors, issues: issues };
+}
+
+// ============================================================
+// Raw Plugin API code (escape hatch)
+// ============================================================
+
+function plain(v, d) {
+  if (v === figma.mixed) return '(mixed)';
+  if (typeof v === 'function') return undefined;
+  if (v == null || typeof v !== 'object') return v;
+  if (d > 6) return '(deep)';
+  if (v instanceof Uint8Array) return '<' + v.length + ' bytes>';
+  if (Array.isArray(v)) return v.slice(0, 500).map((x) => plain(x, d + 1));
+  if (typeof v.id === 'string' && typeof v.type === 'string' && 'parent' in v) return { id: v.id, name: v.name, type: v.type }; // a node
+  const o = {};
+  for (const k of Object.keys(v)) o[k] = plain(v[k], d + 1);
+  return o;
+}
+
+/** Runs p.code as the body of an async function(figma, getNode, log). One undo step; a throw undoes what it changed. */
+async function runCode(p) {
+  if (typeof p.code !== 'string' || !p.code.trim()) throw new Error('run needs code');
+  await loadAllPages();
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const fn = new AsyncFunction('figma', 'getNode', 'log', p.code);
+  const logs = [];
+  const log = (...a) => { if (logs.length < 200) logs.push(a.map((x) => (typeof x === 'string' ? x : JSON.stringify(plain(x, 0)))).join(' ')); };
+  let changed = 0;
+  const onChange = (e) => { changed += e.documentChanges.length; };
+  figma.on('documentchange', onChange);
+  // documentchange events arrive asynchronously, after the code returns: wait for them before counting,
+  // or a failed run that changed the file would look like it changed nothing and not be undone
+  const settle = () => new Promise((r) => setTimeout(r, 100));
+  if (typeof figma.commitUndo === 'function') figma.commitUndo();
+  try {
+    const value = await fn(figma, getNode, log);
+    await settle();
+    if (typeof figma.commitUndo === 'function') figma.commitUndo();
+    return { value: plain(value, 0), logs: logs, changes: changed };
+  } catch (e) {
+    await settle();
+    // No figma.triggerUndo(): it reverts more than this call (see the edit command). Say what is left instead.
+    const note = changed ? ' (' + changed + ' change(s) made before the error were kept; check the file)' : ' (the file was not changed)';
+    throw new Error(String((e && e.message) || e) + note + (logs.length ? '\nlog:\n' + logs.join('\n') : ''));
+  } finally {
+    figma.off('documentchange', onChange);
+  }
+}
+
+// ============================================================
+// Checkpoints: a copy of a subtree on a "Bridge checkpoints" page
+// ============================================================
+
+const CP_PAGE = 'Bridge checkpoints';
+
+async function checkpoint(p) {
+  await loadAllPages();
+  let page = figma.root.children.find((pg) => pg.name === CP_PAGE) || null;
+  const saved = () => (page ? page.children.filter((n) => n.getPluginData('checkpoint')) : [])
+    .map((n) => ({ copy: n, data: JSON.parse(n.getPluginData('checkpoint')) }));
+  if (p.action === 'list') return { checkpoints: saved().map((s) => Object.assign({ copyId: s.copy.id, type: s.copy.type }, s.data)) };
+  if (figma.editorType === 'dev') throw new Error('Dev Mode is read-only. Open the file in Design mode.');
+  if (!p.label || !/^[\w.-]+$/.test(p.label)) throw new Error('checkpoint needs --name made of letters, digits, _ . -');
+  const existing = saved().find((s) => s.data.label === p.label) || null;
+
+  if (p.action === 'save') {
+    const node = await getNode(p.nodeId);
+    if (!node) throw new Error('node not found: ' + p.nodeId);
+    if (node.type === 'PAGE' || node.type === 'DOCUMENT') throw new Error('checkpoint a layer, not a page');
+    if (node.type === 'COMPONENT' || node.type === 'COMPONENT_SET' || ('findOne' in node && node.findOne((n) => n.type === 'COMPONENT' || n.type === 'COMPONENT_SET')))
+      throw new Error('cannot checkpoint a component (or a frame holding one): its copy would be a new component, and restoring it would cut every instance off. Checkpoint the screens that use it instead');
+    if (existing && !p.overwrite) throw new Error('checkpoint "' + p.label + '" exists; pass --overwrite');
+    if (typeof figma.commitUndo === 'function') figma.commitUndo();
+    if (existing) existing.copy.remove();
+    if (!page) { page = figma.createPage(); page.name = CP_PAGE; }
+    const parent = node.parent;
+    const copy = node.clone();
+    const bottom = page.children.reduce((m, n) => Math.max(m, n.y + n.height), -200);
+    page.appendChild(copy);
+    copy.x = 0; copy.y = bottom + 200;
+    copy.name = '[' + p.label + '] ' + node.name;
+    copy.setPluginData('checkpoint', JSON.stringify({ label: p.label, nodeId: node.id, name: node.name, parentId: parent.id,
+      index: parent.children.indexOf(node), x: node.x, y: node.y, page: (pageOf(node) || {}).name, savedAt: new Date().toISOString() }));
+    if (typeof figma.commitUndo === 'function') figma.commitUndo();
+    return { saved: p.label, copyId: copy.id, nodeId: node.id, name: node.name };
+  }
+
+  if (!existing) throw new Error('no checkpoint "' + p.label + '" (see: checkpoint list)');
+
+  if (p.action === 'restore') {
+    const d = existing.data;
+    const current = await getNode(d.nodeId);
+    const parent = current ? current.parent : await getNode(d.parentId);
+    if (!parent) throw new Error('the original layer and its parent are both gone; copy it from the "' + CP_PAGE + '" page by hand');
+    const index = current ? parent.children.indexOf(current) : Math.min(d.index, parent.children.length);
+    const plan = { restore: p.label, replaces: current ? { id: current.id, name: current.name } : null, into: { id: parent.id, name: parent.name }, index: index };
+    if (!p.apply) return Object.assign(plan, { applied: false });
+    if (typeof figma.commitUndo === 'function') figma.commitUndo();
+    const fresh = existing.copy.clone();
+    parent.insertChild(index, fresh);
+    fresh.x = d.x; fresh.y = d.y;
+    fresh.name = d.name;
+    fresh.setPluginData('checkpoint', '');
+    if (current) current.remove();
+    if (typeof figma.commitUndo === 'function') figma.commitUndo();
+    // later restores of this checkpoint replace the restored layer, which has a new id
+    d.nodeId = fresh.id;
+    existing.copy.setPluginData('checkpoint', JSON.stringify(d));
+    return Object.assign(plan, { applied: true, newId: fresh.id });
+  }
+
+  if (p.action === 'delete') {
+    existing.copy.remove();
+    if (page && !page.children.length && figma.root.children.length > 1) {
+      if (figma.currentPage === page) await figma.setCurrentPageAsync(figma.root.children.find((pg) => pg !== page));
+      page.remove();
+    }
+    return { deleted: p.label };
+  }
+  throw new Error('checkpoint action must be save, list, restore or delete');
 }
 
 async function handle(cmd, p) {
@@ -1974,13 +2419,21 @@ async function handle(cmd, p) {
     }
 
     case 'find_nodes': {
+      // regex: name and text are case-insensitive regular expressions instead of substrings
+      let rxName = null, rxText = null;
+      try {
+        if (p.regex && p.name) rxName = new RegExp(String(p.name), 'i');
+        if (p.regex && p.text) rxText = new RegExp(String(p.text), 'i');
+      } catch (e) { throw new Error('bad regex: ' + e.message); }
       const name = p.name && String(p.name).toLowerCase();
-      if (p.allPages) await loadAllPages();
-      const scope = p.allPages ? figma.root : figma.currentPage;
+      if (p.allPages || p.nodeId) await loadAllPages();
+      const scope = p.nodeId ? await getNode(p.nodeId) : p.allPages ? figma.root : figma.currentPage;
+      if (!scope || !('findAll' in scope)) throw new Error('cannot search inside ' + p.nodeId);
       const matches = scope.findAll((n) => {
         if (p.type && n.type !== p.type) return false;
-        if (name && n.name.toLowerCase().indexOf(name) < 0) return false;
-        if (p.text && !(n.type === 'TEXT' && String(n.characters).indexOf(p.text) >= 0)) return false;
+        if (p.visibleOnly && hiddenChain(n).length) return false;
+        if (name && (rxName ? !rxName.test(n.name) : n.name.toLowerCase().indexOf(name) < 0)) return false;
+        if (p.text && !(n.type === 'TEXT' && (rxText ? rxText.test(n.characters) : String(n.characters).indexOf(p.text) >= 0))) return false;
         return true;
       });
       return {
@@ -2002,6 +2455,14 @@ async function handle(cmd, p) {
 
     case 'audit_text':
       return await auditText(p.nodeId, { includeHidden: !!p.includeHidden, grow: p.grow });
+
+    case 'fonts': return await fontInventory(p);
+    case 'export_states': return await exportStates(p);
+    case 'export_atlas': return await exportAtlas(p);
+    case 'export_9slice': return await export9(p);
+    case 'lint': return await lint(p);
+    case 'run': return await runCode(p);
+    case 'checkpoint': return await checkpoint(p);
 
     /** Batch export: many nodes in one round trip, instead of one WebSocket call per image */
     case 'export_nodes': {
@@ -2039,10 +2500,10 @@ async function handle(cmd, p) {
       if (!ops.length) throw new Error('edit requires params.ops = [{ op, ... }]');
       if (ops.length > 1000) throw new Error('too many operations in one request (max 1000)');
       await loadAllPages();
-      const preview = await runOps(ops, false, { mutated: false });
+      const preview = await runOps(ops, false, { mutated: false, created: [] });
       if (!p.apply) return { applied: false, results: preview };
 
-      const ctx = { mutated: false, motionMutated: false, motion: [] };
+      const ctx = { mutated: false, motionMutated: false, motion: [], created: [], done: 0 };
       if (typeof figma.commitUndo === 'function') figma.commitUndo(); // checkpoint before our changes
       try {
         const results = await runOps(ops, true, ctx);
@@ -2055,11 +2516,15 @@ async function handle(cmd, p) {
           const failed = restoreMotion(ctx);
           notes.push(failed ? failed + ' keyframe change(s) could not be restored; check the file' : 'keyframe changes restored');
         }
-        // Only undo when this request changed the document itself. With nothing of ours on the undo
-        // stack, triggerUndo() would revert the previous request instead.
+        // No figma.triggerUndo(): in Figma it reverts more than this request (earlier, finished requests
+        // too; commitUndo() does not hold a boundary). Roll back precisely what can be: layers this
+        // request created are deleted. Other changes stay, and the message says which operations made them.
         if (ctx.mutated) {
-          if (typeof figma.triggerUndo === 'function') { figma.triggerUndo(); notes.push('the partial changes were undone'); }
-          else notes.push('some changes may have been applied; check the file');
+          let removed = 0;
+          for (const n of ctx.created.slice().reverse()) { try { if (!n.removed) { n.remove(); removed++; } } catch (_) { /* already gone */ } }
+          if (removed) notes.push(removed + ' layer(s) this request created were deleted');
+          if (ctx.done) notes.push('operations 1-' + ctx.done + ' ran before it; their changes to existing layers were kept, check them in the file (Cmd+Z may revert more than this request)');
+          else if (!removed) notes.push('the failing operation may have changed the file before it failed; check it');
         }
         throw new Error(String((e && e.message) || e) + (notes.length ? ' (' + notes.join('; ') + ')' : ''));
       }

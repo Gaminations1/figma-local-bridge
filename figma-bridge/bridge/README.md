@@ -148,6 +148,110 @@ code is 2 when any text is cut, overflows or could not be measured, so scripts c
 The idea comes from the `auditTextOverflow` tool in
 [david-buck/figma-local-bridge](https://github.com/david-buck/figma-local-bridge) (MIT).
 
+## Unity exports
+
+Images cover exactly the layer's box (shadows outside it are cut, nothing is added), and every rect is
+measured in the PNG's own pixels, read from its header, so a manifest cannot drift from its image.
+
+```bash
+# one file per variant of a component set (or per visible child of a frame) + btn_states.json
+bun bridge/cli.ts states --node 7123:100 --out out/ui/btn --scale 2 --prefix btn --prop State
+bun bridge/cli.ts states --node 7123:100 --out out/ui/btn --where '{"Size":"L"}'
+
+# sprite sheet: the frame's visible direct children are the sprites; sheet.json has top-left rects
+# and `unity` rects (origin bottom-left, as in the Sprite Editor)
+bun bridge/cli.ts atlas --node 7123:200 --out out/ui/icons.png --scale 2
+
+# 9-slice: PNG + panel.9slice.json with unitySpriteBorder [L, B, R, T] in texture pixels
+bun bridge/cli.ts slice9 --node 7123:300 --out out/ui/panel.png --scale 2
+bun bridge/cli.ts slice9 --node 7123:300 --out out/ui/panel.png --insets 24,24,24,24
+```
+
+9-slice insets come from `--insets top,right,bottom,left` (design pixels), else from a child layer named
+`9slice` drawn over the part that stretches (hidden while exporting), else from the corner radius plus
+the stroke. `dump` records also carry `rotation`, `flipped` and the 2x3 `transform` of rotated or
+mirrored layers.
+
+## Checks
+
+```bash
+bun bridge/cli.ts lint  --node 7123:26830          # design-system lint, read-only
+bun bridge/cli.ts fonts [--node <id>]              # fonts in use; exit 2 if one is not installed
+bun bridge/cli.ts compare a.png b.png --diff d.png # pixel diff of two PNGs (Figma export vs Unity capture)
+```
+
+`lint` reports colours that come from neither a paint style nor a variable (grouped by colour, with
+the style or variable that has the same value), text without a text style, layers detached from a
+component, text whose contrast with the solid fill behind it is below WCAG (4.5:1, or 3:1 for large
+text; reported as info when the text has a stroke or shadow), and missing fonts. Layers inside
+instances are only checked for fonts and contrast: their paints come from the main component.
+
+`compare` compares colours premultiplied by alpha, so transparent pixels match whatever colour they
+hold. `--tolerance` (default 8 of 255) absorbs anti-aliasing; images of different sizes are compared
+after a nearest-neighbour resize of the second, with a note. Exit 2 when more than `--max-percent`
+(default 0) of the pixels differ.
+
+### Review: before and after an edit
+
+```bash
+bun bridge/cli.ts review save    --node 7123:26830 --name levelend
+# ... edit ...
+bun bridge/cli.ts review compare --name levelend
+```
+
+`save` stores an export and a node dump under `out/review/<name>/`. `compare` exports and dumps the
+same node again and reports the pixel diff (red in `diff.png`) and the layers added, removed or
+changed (position, size, text, fills, font, visibility, ...). Exit 2 when anything changed.
+
+## Safety nets
+
+```bash
+bun bridge/cli.ts checkpoint save    --node 7123:26830 --name before-rework
+bun bridge/cli.ts checkpoint list
+bun bridge/cli.ts checkpoint restore --name before-rework            # preview
+bun bridge/cli.ts checkpoint restore --name before-rework --apply
+bun bridge/cli.ts checkpoint delete  --name before-rework
+bun bridge/cli.ts journal --tail 20
+```
+
+A checkpoint is a copy of the layer on a page named **Bridge checkpoints** (made on first save,
+removed with the last checkpoint). Restore puts a fresh copy back in the original parent, at the same
+place and order, and deletes the current layer. The restored layer gets a **new
+id**. Components, and frames holding components, are refused: a copy of a component is a new
+component and restoring it would cut every instance off. Keyframe tracks travel with the copy.
+
+The journal (`out/journal.jsonl`) gets one line for every change made through the CLI: applied edits,
+`run` calls that changed the document, and checkpoint saves, restores and deletes.
+
+`FIGMA_BRIDGE_READONLY=1 bun run bridge/server.ts` starts a relay that refuses `edit --apply`, `run`
+and checkpoint changes. Reads, previews and exports still work.
+
+## Tokens
+
+```bash
+bun bridge/cli.ts tokens export --collection Theme --out out/tokens/theme.json
+bun bridge/cli.ts tokens diff   --file out/tokens/theme.json
+bun bridge/cli.ts tokens import --file out/tokens/theme.json [--apply]
+```
+
+The file is `{collection, modes, vars: {name: {mode: value}}}`; colours are `#RRGGBB[AA]`. Import
+creates the collection, modes and variables that are missing and updates values; it never deletes.
+Aliases (`alias:<id>`) are exported as they are and skipped on import.
+
+## Raw Plugin API
+
+For anything the commands do not cover:
+
+```bash
+bun bridge/cli.ts run --code 'const n = await getNode("1:2"); n.opacity = 0.5; return n'
+bun bridge/cli.ts run --file scripts/fix.js
+```
+
+The code is the body of `async (figma, getNode, log) => { ... }`. The return value is printed (nodes
+as `{id, name, type}`), `log(...)` lines too. If it throws, what it changed before the error stays (the
+error says how many changes): Figma has no reliable way to undo just this call. There is no preview:
+read first, then change, or save a `checkpoint` first.
+
 ## Plugin panel
 
 The panel is a small bar showing the connection status. Click **Hide** to hide it: the bridge keeps
@@ -166,14 +270,17 @@ changes, so there is still no quota and no cost. You need edit access to the fil
 view-only files are read-only).
 
 **Every edit is a preview unless you add `--apply`.** The plugin always validates the whole request
-first; if anything is wrong, nothing changes. With `--apply`, everything in one request becomes a
-single undo step, so **Cmd+Z** in Figma reverts it. **Keyframe changes are the exception:** Figma does
-not record them in its undo history, so Cmd+Z does not revert them (the CLI says so when a request
-changed keyframes).
+first; if anything is wrong, nothing changes. **Cmd+Z** in Figma reverts bridge changes, but do not
+count on it reverting exactly one request: Figma groups plugin changes into undo steps its own way,
+and one Cmd+Z can take back several earlier requests too. For a real way back, save a `checkpoint`
+before a big change. **Keyframe changes** are not in Figma's undo history at all (the CLI says so when a
+request changed keyframes).
 
 If an op still fails half-way through an apply, the plugin puts back the keyframes it changed and
-undoes its other changes; it never calls undo when only keyframes changed (that would revert the
-*previous* request).
+deletes the layers the request created; the error names the operations that ran before the failing
+one, whose changes to existing layers stay. It does not call `figma.triggerUndo()`: tested on
+2026-12-11, that reverted earlier, finished requests along with the failed one, because
+`figma.commitUndo()` does not hold an undo boundary.
 
 Groups: Figma can shift the other layers of a group while an edit changes the group's bounds. After
 each op the plugin checks the layers of the outermost group around it and moves back any layer the
@@ -204,6 +311,9 @@ bun bridge/cli.ts edit   --json '[{"op":"set","node":"12:34","props":{"visible":
 | `flip` | `node`, `child?`, `axis` (`x` or `y`) | Mirror a layer around its own centre; it stays in place |
 | `select` | `nodes` | Select and zoom to layers in Figma |
 | `annotate` | `node`, `label` | Replace the layer's Dev Mode annotations with one markdown note (`label` empty clears them) |
+| `swap` | `node`, `child?`, `component` or `componentKey` | Change an instance's main component (a set means its default variant); Figma keeps overrides whose layers still exist |
+| `replace` | `nodes` (or `node`), `component`, `resize?`, `keepName?` | Turn each layer into an instance of `component` in its place (same parent, order, x/y; name kept unless `keepName:false`); the layer is deleted. Nothing checks that it looks like the component: preview first |
+| `libinfo` | `node?` | Read-only: variable collections, paint/text/effect styles, component sets with their property definitions, loose components, and how many layers under `node` (default: current page) use styles or variables |
 
 `parent` defaults to the current page (for `duplicate`: the source's parent). `as: "card"` names a new layer so later operations in the
 same request can use `"$card"` as a node or parent.

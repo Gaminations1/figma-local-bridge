@@ -26,6 +26,17 @@ const MAX_PAYLOAD = 512 * 1024 * 1024;
 
 const TOKEN_FILE = join(import.meta.dir, '..', '.bridge-token');
 
+// FIGMA_BRIDGE_READONLY=1: refuse every command that changes the file (exports and previews still work;
+// exports only change layers temporarily and put them back).
+const READONLY = process.env.FIGMA_BRIDGE_READONLY === '1';
+function writeRefused(cmd: string, params: any): string | null {
+  if (!READONLY) return null;
+  if (cmd === 'edit' && params && params.apply) return 'edit --apply';
+  if (cmd === 'run') return 'run';
+  if (cmd === 'checkpoint' && params && params.action !== 'list' && !(params.action === 'restore' && !params.apply)) return 'checkpoint ' + params.action;
+  return null;
+}
+
 function loadToken(): string {
   if (process.env.FIGMA_BRIDGE_TOKEN) return process.env.FIGMA_BRIDGE_TOKEN;
   if (existsSync(TOKEN_FILE)) return readFileSync(TOKEN_FILE, 'utf8').trim();
@@ -96,6 +107,11 @@ const server = Bun.serve<WsData>({
 
       // Client command -> forward to the plugin
       const id = msg.id || `c${++seq}`;
+      const refused = writeRefused(msg.cmd, msg.params);
+      if (refused) {
+        ws.send(JSON.stringify({ id, error: `read-only bridge (FIGMA_BRIDGE_READONLY=1): ${refused} is refused` }));
+        return;
+      }
       if (!figmaWs) {
         ws.send(JSON.stringify({
           id,
@@ -122,4 +138,4 @@ const server = Bun.serve<WsData>({
   },
 });
 
-console.log(`[bridge] ws://localhost:${server.port}  (plugin ?role=figma / client ?role=client)`);
+console.log(`[bridge] ws://localhost:${server.port}  (plugin ?role=figma / client ?role=client)${READONLY ? '  READ-ONLY' : ''}`);
