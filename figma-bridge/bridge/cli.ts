@@ -220,9 +220,10 @@ async function main() {
       console.log(`${r.total} matches${r.total > r.nodes.length ? ` (showing first ${r.nodes.length})` : ''}`);
       for (const n of r.nodes) {
         const size = n.w !== undefined ? `${n.w}x${n.h}` : '-';
+        const pos = n.absX !== undefined ? `  @ ${n.absX},${n.absY}` : '';
         const extra = [n.hidden ? 'HIDDEN' : '', n.text ? `"${String(n.text).replace(/\n/g, ' ').slice(0, 30)}"` : '']
           .filter(Boolean).join(' ');
-        console.log(`  ${n.id.padEnd(16)}${String(n.type).padEnd(11)}${size.padEnd(12)}${n.name}${extra ? '  · ' + extra : ''}`);
+        console.log(`  ${n.id.padEnd(16)}${String(n.type).padEnd(11)}${size.padEnd(12)}${n.name}${pos}${extra ? '  · ' + extra : ''}`);
         if (n.path) console.log(`  ${' '.repeat(16)}└ ${n.path}`);
       }
       break;

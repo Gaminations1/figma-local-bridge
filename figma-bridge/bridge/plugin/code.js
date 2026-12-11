@@ -131,6 +131,10 @@ function extract(node, parentBox) {
     rec.y = r2(parentBox ? box.y - parentBox.y : 0);
     rec.w = r2(box.width);
     rec.h = r2(box.height);
+    // Canvas (page) position, so a layer can be placed next to another anywhere on the page.
+    // x/y stay relative to the parent for REST compatibility; for a dump root they are 0.
+    rec.absX = r2(box.x);
+    rec.absY = r2(box.y);
   }
 
   // Render bounds: the area actually painted, including effects such as shadows.
@@ -249,7 +253,10 @@ function walk(node, parentBox, depth, maxDepth, acc) {
   acc.push(rec);
   if (depth >= maxDepth) return acc;
   const kids = 'children' in node ? node.children : [];
-  const nextBox = ('absoluteBoundingBox' in node && node.absoluteBoundingBox) || parentBox;
+  // A page has no bounding box: its children are measured from the canvas origin, so a dump of a
+  // page reports where each top-level frame sits instead of 0,0 for all of them.
+  const nextBox = ('absoluteBoundingBox' in node && node.absoluteBoundingBox)
+    || (node.type === 'PAGE' ? { x: 0, y: 0 } : parentBox);
   for (const k of kids) walk(k, nextBox, depth + 1, maxDepth, acc);
   return acc;
 }

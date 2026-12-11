@@ -102,7 +102,10 @@ node and its descendants (instance sublayers cannot carry tracks). It combines w
 All three need a file you can edit (not Dev Mode).
 
 `dump` output has the same fields as a REST dump: `id/name/type/x/y/w/h/depth/font/fills/
-effects/layout/exportSettings/renderBounds`, in depth-first order.
+effects/layout/exportSettings/renderBounds`, in depth-first order. `x`/`y` are relative to the
+parent (0 for the dump root); `absX`/`absY` are canvas coordinates, the same space `set` uses for a
+top-level frame. A dump of a page (`--node 0:1 --depth 1`) lists where each top-level frame sits, and
+`find` prints `@ absX,absY` for every match.
 
 `batch` manifest format:
 
@@ -239,6 +242,8 @@ Write them with `edit` (preview unless `--apply`, one undo step like every other
 - `ease` is the curve from this key to the next: `LINEAR` (default), `EASE_IN`, `EASE_OUT`, `EASE_IN_AND_OUT`,
   `EASE_OUT_BACK`, or `[x1, y1, x2, y2]` for a custom cubic bezier.
 - `base` is the value outside the keyed range; it defaults to the existing track's, or 1 for opacity/scale, else 0.
+  Keep `base` at the rest value (1) for `SCALE_*` tracks: with another base, `export --time` renders every
+  key multiplied by it (a 0.3 base turned a peak of 1 into 0.3).
 - Components inside one component set share one timeline. Duplicating a layer copies its keyframes.
 - Figma cannot animate layers inside an instance (ids like `I12:3;45:6`); the preview rejects them.
   Animate the instance itself, or hide that layer and animate a copy placed over it.
