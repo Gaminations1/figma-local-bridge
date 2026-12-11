@@ -1830,13 +1830,22 @@ function restoreGroups(snap, o, refs, target) {
   if (target && !target.removed && o.props && (o.op === 'set' || o.op === 'create' || o.op === 'duplicate' || o.op === 'instance')) {
     for (const k of ['x', 'y']) if (typeof o.props[k] === 'number') want[k] = o.props[k];
   }
+  // A moved, rescaled or flipped layer carries its own descendants with it, so their moves are meant too.
+  // Without this, moving or rescaling a GROUP inside a group put its children back where they were: the
+  // group stayed put and a rescaled glyph slid off-centre in its tile.
+  const insideMeant = (n) => {
+    for (let p = n.parent; p && p.type !== 'PAGE' && p.type !== 'DOCUMENT'; p = p.parent) {
+      if (meant.has(p.id)) return true;
+    }
+    return false;
+  };
   let fixed = 0;
   for (let pass = 0; pass < 4; pass++) {
     let moved = 0;
     for (const k of Object.keys(want)) if (Math.abs(target[k] - want[k]) > 0.01) { target[k] = want[k]; moved++; }
     for (const s of snap) {
       const n = s.node;
-      if (n.removed || meant.has(n.id)) continue;
+      if (n.removed || meant.has(n.id) || insideMeant(n)) continue;
       if (meant.has('*child*') && o.child != null) continue; // can't tell which descendant was meant; leave all
       const dx = n.absoluteTransform[0][2] - s.x, dy = n.absoluteTransform[1][2] - s.y;
       if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) { n.x -= dx; n.y -= dy; moved++; }

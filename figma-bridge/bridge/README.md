@@ -178,6 +178,8 @@ undoes its other changes; it never calls undo when only keyframes changed (that 
 Groups: Figma can shift the other layers of a group while an edit changes the group's bounds. After
 each op the plugin checks the layers of the outermost group around it and moves back any layer the
 op did not mean to move (the result notes "kept N grouped layer(s) in place").
+Layers inside the moved, rescaled or flipped layer count as meant: moving or rescaling a group keeps its
+children with it.
 
 ```bash
 bun bridge/cli.ts set    --node 12:34 --props '{"opacity":0.5,"fills":"#FF8800"}' --apply
