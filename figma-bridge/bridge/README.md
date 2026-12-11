@@ -198,6 +198,7 @@ bun bridge/cli.ts edit   --json '[{"op":"set","node":"12:34","props":{"visible":
 | `rescale` | `node`, `child?`, `scale` | Scale a layer and everything in it (strokes, effects, text) |
 | `flip` | `node`, `child?`, `axis` (`x` or `y`) | Mirror a layer around its own centre; it stays in place |
 | `select` | `nodes` | Select and zoom to layers in Figma |
+| `annotate` | `node`, `label` | Replace the layer's Dev Mode annotations with one markdown note (`label` empty clears them) |
 
 `parent` defaults to the current page. `as: "card"` names a new layer so later operations in the
 same request can use `"$card"` as a node or parent.
@@ -253,6 +254,25 @@ Write them with `edit` (preview unless `--apply`, one undo step like every other
   { "op": "timeline", "node": "12:30", "duration": 6 }
 ]
 ```
+
+### Sizes inside instances
+
+Figma may ignore a width or height change on a layer inside an instance (seen on files with motion: the call
+succeeds but the size stays). `set` now fails with a clear error in that case instead of reporting success.
+To give instances different sizes of an inner layer (progress fill, glow, bar), drive the size by a variable:
+
+```json
+[
+  { "op": "variables", "collection": "LB / Streak Fill", "modes": ["Normal", "At 5:00", "Urgent"],
+    "vars": [{ "name": "Fill Width", "type": "FLOAT", "scopes": ["WIDTH_HEIGHT"],
+               "values": { "Normal": 420, "At 5:00": 117, "Urgent": 98 } }] },
+  { "op": "bind", "node": "<main component layer id>", "collection": "LB / Streak Fill", "fields": { "width": "Fill Width" } },
+  { "op": "mode", "node": "<instance id>", "collection": "LB / Streak Fill", "mode": "At 5:00" }
+]
+```
+
+`bind` with `fields` binds only the node given (add `deepFields` for its whole subtree). A mode set on a main
+component is inherited by its instances; a mode set on an instance or frame overrides it there.
 
 ### Properties (`props`)
 

@@ -686,6 +686,8 @@ async function exportCopy(node, t, settings, o) {
 //   { op: 'mode',      node, collection, mode }                  explicit variable mode for a frame / instance
 //   { op: 'prop',      node, name, type:'TEXT'|'BOOLEAN'|'INSTANCE_SWAP'|'VARIANT', value, link?:[{ node, field }] }
 //   { op: 'setprops',  node, values:{ name: value } }            set component properties on an instance
+//   { op: 'annotate',  node, label }                             replace the node's Dev Mode annotations with one note
+//                                                                (markdown; label null or '' clears them)
 // A node is an id ("12:34") or "$name" for a node created earlier in the same request with `as`.
 
 const TEXT_PROPS = new Set([
@@ -940,6 +942,12 @@ async function applyProps(node, props, apply, ctx) {
     else if (k === 'padding') {
       node.paddingTop = v[0]; node.paddingRight = v[1]; node.paddingBottom = v[2]; node.paddingLeft = v[3];
     } else node[k] = v;
+    if ((k === 'width' || k === 'height') && Math.abs(node[k] - v) > 0.5 && String(node.id).indexOf('I') === 0) {
+      // Figma can ignore size overrides on layers inside instances without an error: say so instead of reporting success
+      throw new Error('Figma ignored the ' + k + ' change on ' + node.id + ' "' + node.name + '" (a layer inside an instance; it stays '
+        + Math.round(node[k]) + '). Bind the main component layer\'s ' + k + ' to a FLOAT variable (ops variables + bind fields)'
+        + ' and give each instance its own mode (op mode). README: "Sizes inside instances".');
+    }
     ctx.mutated = true;
   }
   for (const k of ['x', 'y']) if (k in conv && Math.abs(node[k] - conv[k]) > 0.01) node[k] = conv[k];
@@ -1483,6 +1491,19 @@ async function runOps(ops, apply, ctx) {
             ctx.mutated = true;
           }
           results.push(Object.assign({ i: i + 1, op: 'prop', changes: [{ prop: o.name, to: key }] }, describe(node)));
+          break;
+        }
+
+        case 'annotate': {
+          // { op:'annotate', node, label } -> one Dev Mode annotation (labelMarkdown), replaces existing ones
+          const node = await resolve(o.node, 'node');
+          const label = o.label == null ? '' : String(o.label);
+          if (apply) {
+            if (!('annotations' in node)) throw new Error(node.type + ' cannot hold annotations');
+            node.annotations = label ? [{ labelMarkdown: label }] : [];
+            ctx.mutated = true;
+          }
+          results.push(Object.assign({ i: i + 1, op: 'annotate', changes: [{ prop: 'annotations', to: label || '(none)' }] }, describe(node)));
           break;
         }
 
