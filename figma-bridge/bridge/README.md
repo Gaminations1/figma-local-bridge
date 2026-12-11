@@ -191,7 +191,7 @@ bun bridge/cli.ts edit   --json '[{"op":"set","node":"12:34","props":{"visible":
 | `set` | `node`, `props` | Change properties |
 | `create` | `type`, `parent?`, `index?`, `props?`, `as?` | New `FRAME` `RECTANGLE` `ELLIPSE` `TEXT` `LINE` `POLYGON` `STAR` `COMPONENT` |
 | `instance` | `component` (id) or `componentKey` (library), `parent?`, `index?`, `props?`, `as?` | Place a component instance |
-| `duplicate` | `node`, `child?`, `parent?`, `index?`, `props?`, `as?` | Copy a layer |
+| `duplicate` | `node`, `child?`, `parent?`, `index?`, `props?`, `as?` | Copy a layer (without `parent`: into the source's own parent, just above it; `x`/`y` are in that parent's space) |
 | `move` | `node`, `child?`, `parent`, `index?` | Move into another frame/group |
 | `group` | `nodes`, `name?`, `as?` | Group layers |
 | `delete` | `node` | Remove a layer |
@@ -200,7 +200,7 @@ bun bridge/cli.ts edit   --json '[{"op":"set","node":"12:34","props":{"visible":
 | `select` | `nodes` | Select and zoom to layers in Figma |
 | `annotate` | `node`, `label` | Replace the layer's Dev Mode annotations with one markdown note (`label` empty clears them) |
 
-`parent` defaults to the current page. `as: "card"` names a new layer so later operations in the
+`parent` defaults to the current page (for `duplicate`: the source's parent). `as: "card"` names a new layer so later operations in the
 same request can use `"$card"` as a node or parent.
 
 Example `ops.json`:

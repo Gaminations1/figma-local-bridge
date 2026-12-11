@@ -1540,6 +1540,12 @@ async function runOps(ops, apply, ctx) {
             node = src.clone();
             ctx.mutated = true;
             if (parent) insertInto(parent, node, o.index);
+            else {
+              // Figma's clone() lands on the page: keep the copy next to its source (same section / frame / group),
+              // so x / y stay in the source's coordinate space
+              const sp = src.parent;
+              if (sp && sp.type !== 'PAGE' && typeof sp.insertChild === 'function') insertInto(sp, node, o.index != null ? o.index : sp.children.indexOf(src) + 1);
+            }
           }
           // validate props against the real source when previewing
           const changes = await applyProps(apply || src.__dry ? node : src, o.props, apply, ctx);
