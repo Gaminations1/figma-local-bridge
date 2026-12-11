@@ -140,7 +140,23 @@ function extract(node, parentBox) {
   if (rb && box && (r2(rb.width) !== r2(box.width) || r2(rb.height) !== r2(box.height))) {
     rec.renderBounds = { dx: r2(rb.x - box.x), dy: r2(rb.y - box.y), w: r2(rb.width), h: r2(rb.height) };
   }
+  // Text that is invisible at rest (opacity 0 or hidden on itself or a parent, e.g. an animated face) has no
+  // render bounds. Measure its ink on a temporary visible clone on the page, then delete the clone.
+  if (!rb && box && node.type === 'TEXT') {
+    try {
+      const c = node.clone();
+      figma.currentPage.appendChild(c);
+      c.visible = true; c.opacity = 1; c.x = box.x; c.y = box.y;
+      const cb = c.absoluteBoundingBox, cr = c.absoluteRenderBounds;
+      if (cb && cr) {
+        rec.renderBounds = { dx: r2(cr.x - cb.x), dy: r2(cr.y - cb.y), w: r2(cr.width), h: r2(cr.height) };
+        rec.inkFromClone = true;
+      }
+      c.remove();
+    } catch (e) { /* leave unmeasured */ }
+  }
 
+  if ('clipsContent' in node && node.clipsContent === true) rec.clips = true;
   if ('visible' in node && node.visible === false) rec.hidden = true;
   if ('opacity' in node && node.opacity !== undefined && node.opacity !== 1) rec.opacity = r2(node.opacity);
 
