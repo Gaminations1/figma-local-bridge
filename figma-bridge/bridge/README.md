@@ -350,10 +350,12 @@ Write them with `edit` (preview unless `--apply`, one undo step like every other
 | `timeline` | `node`, `duration` (s) | Set the length of the node's timeline (frame, or the component set for components) |
 
 - `property`: `OPACITY`, `SCALE_XY`, `ROTATION`, `TRANSLATION_X`, `TRANSLATION_Y`, ... (as `tracks` lists them).
-- `t` is seconds on the timeline. `v` is a number, or `{ "x": 1, "y": 1 }` for `*_XY` properties.
+- `t` is seconds on the timeline. `v` is a number, or `{ "x": 1, "y": 1 }` for `*_XY` properties; a plain
+  number on a `*_XY` property means the same value on both axes (`1.2` is `{ "x": 1.2, "y": 1.2 }`).
 - `ease` is the curve from this key to the next: `LINEAR` (default), `EASE_IN`, `EASE_OUT`, `EASE_IN_AND_OUT`,
   `EASE_OUT_BACK`, or `[x1, y1, x2, y2]` for a custom cubic bezier.
 - `base` is the value outside the keyed range; it defaults to the existing track's, or 1 for opacity/scale, else 0.
+  It takes the same forms as `v` (`"base": 1` on `SCALE_XY` is `{ "x": 1, "y": 1 }`).
   Keep `base` at the rest value (1) for `SCALE_*` tracks: with another base, `export --time` renders every
   key multiplied by it (a 0.3 base turned a peak of 1 into 0.3).
 - Components inside one component set share one timeline. Duplicating a layer copies its keyframes.

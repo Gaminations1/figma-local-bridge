@@ -1050,10 +1050,19 @@ function toEasing(e) {
   return { type: name, easingFunctionCubicBezier: { x1: b[0], y1: b[1], x2: b[2], y2: b[3] } };
 }
 
-function toMotionValue(v) {
-  if (v && typeof v === 'object' && v.type && 'value' in v) return v; // already Figma-shaped
-  if (typeof v === 'number') return { type: 'FLOAT', value: v };
-  if (v && typeof v === 'object' && typeof v.x === 'number' && typeof v.y === 'number') return { type: 'VECTOR', value: { x: v.x, y: v.y } };
+// prop (optional): the track's property. *_XY properties take VECTOR values, so a plain number n
+// becomes { x: n, y: n } (a uniform scale); other properties reject {x, y}.
+function toMotionValue(v, prop) {
+  const xy = !!prop && /_XY$/.test(prop);
+  if (v && typeof v === 'object' && v.type && 'value' in v) {
+    if (xy && v.type === 'FLOAT' && typeof v.value === 'number') return { type: 'VECTOR', value: { x: v.value, y: v.value } };
+    return v; // already Figma-shaped
+  }
+  if (typeof v === 'number') return xy ? { type: 'VECTOR', value: { x: v, y: v } } : { type: 'FLOAT', value: v };
+  if (v && typeof v === 'object' && typeof v.x === 'number' && typeof v.y === 'number') {
+    if (prop && !xy) throw new Error(prop + ' takes a number, not {x, y}');
+    return { type: 'VECTOR', value: { x: v.x, y: v.y } };
+  }
   throw new Error('keyframe value must be a number or {x, y}');
 }
 
@@ -1765,10 +1774,10 @@ async function runOps(ops, apply, ctx) {
           if (!Array.isArray(o.keys) || !o.keys.length) throw new Error('keyframes: keys must be a non-empty list');
           const keyframes = o.keys.map((k, j) => {
             if (typeof k.t !== 'number' || k.t < 0) throw new Error('keyframes: key ' + (j + 1) + ' needs t >= 0 (seconds)');
-            return { timelinePosition: k.t, value: toMotionValue(k.v), easing: toEasing(k.ease) };
+            return { timelinePosition: k.t, value: toMotionValue(k.v, prop), easing: toEasing(k.ease) };
           }).sort((a, b) => a.timelinePosition - b.timelinePosition);
           const existing = !node.__dry && node.manualKeyframeTracks && node.manualKeyframeTracks[prop];
-          const base = o.base != null ? toMotionValue(o.base) : existing ? existing.baseValue : defaultBase(prop);
+          const base = o.base != null ? toMotionValue(o.base, prop) : existing ? existing.baseValue : defaultBase(prop);
           if (apply) { journalTrack(ctx, node, prop); node.applyManualKeyframeTrack(trackField(prop), { baseValue: base, keyframes: keyframes }); ctx.motionMutated = true; }
           results.push(Object.assign({ i: i + 1, op: 'keyframes', changes: [{ prop: prop, to: keyframes.length + ' keys, ' + keyframes[0].timelinePosition + '-' + keyframes[keyframes.length - 1].timelinePosition + 's' }] }, describe(node)));
           break;
