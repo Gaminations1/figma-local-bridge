@@ -907,6 +907,22 @@ async function loadNodeFonts(node) {
   await Promise.all(fonts.map((f) => figma.loadFontAsync(f)));
 }
 
+/**
+ * x / y of a layer mean the top-left of its bounding box in its parent's space (what `dump` reports). Figma's own
+ * node.x / node.y is the transform origin, which differs from the box for a rotated or flipped layer (a group flipped
+ * vertically has its origin at the bottom). Returns origin - box top-left for `k`; 0 for an unrotated layer.
+ */
+function boxOffset(node, k) {
+  try {
+    const t = node.absoluteTransform, b = node.absoluteBoundingBox;
+    if (!t || !b) return 0;
+    const d = k === 'x' ? t[0][2] - b.x : t[1][2] - b.y;
+    return Math.abs(d) > 0.01 ? d : 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
 function currentValue(node, k) {
   try {
     if (k === 'fills' || k === 'strokes') return summarizeFills(node[k]) || [];
@@ -915,6 +931,7 @@ function currentValue(node, k) {
     if (k === 'fontName') return currentFont(node);
     if (k === 'fontFamily') return currentFont(node).family;
     if (k === 'fontStyle') return currentFont(node).style;
+    if (k === 'x' || k === 'y') return r2(node[k] - boxOffset(node, k));
     const v = node[k];
     if (isMixed(v)) return 'MIXED';
     if (typeof v === 'number') return r2(v);
@@ -964,7 +981,8 @@ async function applyProps(node, props, apply, ctx) {
     else if (k === 'height') rs(node.width, v);
     else if (k === 'padding') {
       node.paddingTop = v[0]; node.paddingRight = v[1]; node.paddingBottom = v[2]; node.paddingLeft = v[3];
-    } else node[k] = v;
+    } else if (k === 'x' || k === 'y') node[k] = v + boxOffset(node, k);
+    else node[k] = v;
     if ((k === 'width' || k === 'height') && Math.abs(node[k] - v) > 0.5 && String(node.id).indexOf('I') === 0) {
       // Figma can ignore size overrides on layers inside instances without an error: say so instead of reporting success
       throw new Error('Figma ignored the ' + k + ' change on ' + node.id + ' "' + node.name + '" (a layer inside an instance; it stays '
@@ -973,7 +991,11 @@ async function applyProps(node, props, apply, ctx) {
     }
     ctx.mutated = true;
   }
-  for (const k of ['x', 'y']) if (k in conv && Math.abs(node[k] - conv[k]) > 0.01) node[k] = conv[k];
+  for (const k of ['x', 'y']) {
+    if (!(k in conv)) continue;
+    const want = conv[k] + boxOffset(node, k); // a resize can move the box: put it back where it was asked to be
+    if (Math.abs(node[k] - want) > 0.01) node[k] = want;
+  }
   return changes;
 }
 
